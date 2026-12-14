@@ -486,6 +486,6 @@ less sensitive to them than the throughput of either.
 
 ## Toolchain
 
-It needs Vx v0.0.5 or later. No CUDA is needed. Run `./build.sh`; set `VX_HOME` for a toolchain
-other than `~/.vx/current`. The modules import each other as `fleet_graph::<name>`, so every
-`vxc` command takes `--package fleet_graph=.` from this directory.
+It needs Vx v0.0.5 or later, and was tested with v0.0.7. No CUDA is needed. Run `./build.sh`; set
+`VX_HOME` for a toolchain other than `~/.vx/current`. The modules import each other as
+`fleet_graph::<name>`, so every `vxc` command takes `--package fleet_graph=.` from this directory.

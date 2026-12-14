@@ -5,9 +5,10 @@
 #   ./build.sh                 run it
 #   VX_HOME=<dir> ./build.sh   use a toolchain other than ~/.vx/current
 #
-# Needs Vx v0.0.5 or later, and python3. The compiler checks run `vxc --machine` against the
-# fleet/ machine files of the toolchain. The modules import each other as `fleet_graph::<name>`,
-# and `--package fleet_graph=.` says where that is, so a program in examples/ finds them too.
+# Needs Vx v0.0.5 or later (tested with v0.0.7), and python3. The compiler checks run
+# `vxc --machine` against the fleet/ machine files of the toolchain. The modules import each other
+# as `fleet_graph::<name>`, and `--package fleet_graph=.` says where that is, so a program in
+# examples/ finds them too.
 
 set -euo pipefail
 
