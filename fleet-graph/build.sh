@@ -48,3 +48,9 @@ python3 -I check_procure.py < "$scratch/procure"
 "$VX_HOME/bin/vxc" -a run-jit --package fleet_graph=. examples/pipeline.vx 2> /dev/null | grep -v '^\[' > "$scratch/pipeline"
 cat "$scratch/pipeline"
 python3 -I check_pipeline.py < "$scratch/pipeline"
+
+# 7. The most traffic a campus of identical racks serves: the campus of the AI Tycoon screenshots,
+#    searched over every layout of every pool. The plans must add up.
+"$VX_HOME/bin/vxc" -a run-jit --package fleet_graph=. examples/campus.vx 2> /dev/null | grep -v '^\[' > "$scratch/campus"
+grep -v '^pool:' "$scratch/campus"
+python3 -I check_campus.py < "$scratch/campus"

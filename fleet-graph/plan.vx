@@ -203,10 +203,16 @@ pub fn evaluate_decode(s : Service, dep : Deploy) -> Candidate {
   return Candidate { ok: 1, dep: dep, batch: lo, step: step, ttft: 0.0f64, rate: rate, cost_hr: cost_hr, per_req: cost_hr / 3600.0f64 / rate, xfer: 0.0f64, xnic: 0.0f64, xs: 0, xlat: 0.0f64 };
 }
 
-// Seconds to send the cache of a prompt (entries of `kb` bytes) over `streams` GPUs in parallel
-// at `nic` bytes/s each, plus the latency.
+// The bytes a prefill hands to decode for one prompt: its cache (entries of `kb` bytes) and, for a
+// model with KDA layers, the state of the sequence.
+pub fn handoff_bytes(s : Service, kb : f64) -> f64 {
+  return fl(s.prompt) * kv_elems(s.model) * kb + state_bytes(s.model);
+}
+
+// Seconds to send the cache of a prompt over `streams` GPUs in parallel at `nic` bytes/s each,
+// plus the latency.
 pub fn kv_transfer(s : Service, kb : f64, nic : f64, streams : i32, lat : f64) -> f64 {
-  return fl(s.prompt) * kv_elems(s.model) * kb / (nic * fl(streams)) + lat;
+  return handoff_bytes(s, kb) / (nic * fl(streams)) + lat;
 }
 
 // Prices a prefill replica of a disaggregated service, sending the cache to a decode pool whose
@@ -295,7 +301,7 @@ pub fn best_on_role(s : Service, f : &Fleet, members : &Vec<i32>, best : Candida
             let mut kb = 2.0f64;
             while kb >= 0.9f64 {
               if (kb > 1.5f64 || s.kv_fp8 == 1) && (peer.kb < 0.5f64 || kb == peer.kb) {
-                let dep = Deploy { sku: proto.sku, domains: m, gpd: proto.gpus, dp: dp, cp: cp, wb: wb, kb: kb, cross: cross, lat: lat };
+                let dep = Deploy { sku: proto.sku, domains: m, gpd: proto.gpus, dp: dp, tp: 1, cp: cp, wb: wb, kb: kb, cross: cross, lat: lat };
                 let mut c = no_candidate(dep);
                 if role == 0 {
                   c = evaluate(s, dep);
@@ -331,7 +337,7 @@ pub fn best_on(s : Service, f : &Fleet, members : &Vec<i32>, best : Candidate) -
 // The best candidate of a role the free domains can offer for a service, with the domains it would use.
 pub fn best_role(s : Service, f : &Fleet, free : &Vec<i32>, role : i32, peer : Peer, need : f64) -> Pick {
   let n = count(f);
-  let mut best = no_candidate(Deploy { sku: domain(f, 0).sku, domains: 0, gpd: 0, dp: 0, cp: 1, wb: 2.0f64, kb: 2.0f64, cross: 0.0f64, lat: 0.0f64 });
+  let mut best = no_candidate(Deploy { sku: domain(f, 0).sku, domains: 0, gpd: 0, dp: 0, tp: 1, cp: 1, wb: 2.0f64, kb: 2.0f64, cross: 0.0f64, lat: 0.0f64 });
   let mut best_members = Vec<i32>::with_capacity(1);
   for i in 0..n {
     // i represents its class if it is free and no lower free domain is of that class.

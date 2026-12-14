@@ -20,6 +20,7 @@
 
 import core::convert;
 import core::num;
+import fleet_graph::campus;
 import fleet_graph::cost;
 import fleet_graph::fleet;
 import fleet_graph::graph;
@@ -294,7 +295,7 @@ fn toy_flops() -> Sku {
 }
 
 fn deploy(sku : Sku, domains : i32, gpd : i32, dp : i32, cp : i32, wb : f64, kb : f64, cross : f64, lat : f64) -> Deploy {
-  return Deploy { sku: sku, domains: domains, gpd: gpd, dp: dp, cp: cp, wb: wb, kb: kb, cross: cross, lat: lat };
+  return Deploy { sku: sku, domains: domains, gpd: gpd, dp: dp, tp: 1, cp: cp, wb: wb, kb: kb, cross: cross, lat: lat };
 }
 
 fn test_cost() -> i32 {
@@ -1244,7 +1245,7 @@ fn hand_plan(f : &Fleet, svcs : &Vec<Service>, role : i32, dep : Deploy, batch :
 fn test_pipeline() -> i32 {
   let mut failed = 0;
   let d = deepseek_v3();
-  let link = Deploy { sku: h200(), domains: 1, gpd: 8, dp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 50000000000.0f64, lat: 0.000006f64 };
+  let link = Deploy { sku: h200(), domains: 1, gpd: 8, dp: 1, tp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 50000000000.0f64, lat: 0.000006f64 };
   // One stage is the plain step; the send is the hidden states of the microbatch over the link.
   failed += expect(stage_time(d, link, 1, 64, 8192, 1.0f64) == decode_step_spec(d, link, 64, 8192, 1.0f64), "one stage is the plain decode step");
   failed += expect(stage_time(d, link, 4, 64, 8192, 1.0f64) == decode_step_spec(d, link, 64, 8192, 1.0f64) / 4.0f64, "a stage has 1/pp of the layers");
@@ -1260,14 +1261,14 @@ fn test_pipeline() -> i32 {
   // Odd batch: the microbatch is rounded up.
   failed += expect(close(pp_tpot(d, link, 2, 4, 130, 8192, 1.0f64), 4.0f64 * (stage_time(d, link, 2, 33, 8192, 1.0f64) + send_time(d, link, 33, 1.0f64)), 0.000000001f64), "130 in 4 microbatches are 33 each");
   // Fit: DeepSeek-V3 in fp8 does not fit one node of H100 (81.7 GB of experts a GPU), two stages do.
-  let h100n = Deploy { sku: h100(), domains: 1, gpd: 8, dp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 50000000000.0f64, lat: 0.000006f64 };
+  let h100n = Deploy { sku: h100(), domains: 1, gpd: 8, dp: 1, tp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 50000000000.0f64, lat: 0.000006f64 };
   failed += expect(!pp_fits(d, h100n, 1, 1, 1024), "one H100 node cannot hold DeepSeek-V3 in fp8");
   failed += expect(pp_fits(d, h100n, 2, 1, 1024), "two stages of H100 nodes can");
   failed += expect(pp_fits(d, h100n, 2, 64, 8192) && !pp_fits(d, h100n, 2, 4096, 131072), "...for a small batch of short sequences, not a huge one of long ones");
   // The cache is in the stages' share too: 1024 sequences of 32k need four stages, not two.
   failed += expect(!pp_fits(d, h100n, 2, 1024, 32768) && pp_fits(d, h100n, 4, 1024, 32768), "four stages hold a longer context than two");
   // The Python port prices these again.
-  let h200n = Deploy { sku: h200(), domains: 1, gpd: 8, dp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 50000000000.0f64, lat: 0.000006f64 };
+  let h200n = Deploy { sku: h200(), domains: 1, gpd: 8, dp: 1, tp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 50000000000.0f64, lat: 0.000006f64 };
   show("pipeline", pp_tpot(d, h200n, 2, 4, 1024, 8192, 1.0f64), pp_tpot(d, h100n, 4, 2, 512, 32768, 2.0f64), send_time(d, h100n, 33, 2.0f64));
   return failed;
 }
@@ -1281,7 +1282,7 @@ fn test_network() -> i32 {
   wire(&mut f, 2.0f64);
   let mut svcs = Vec<Service>::with_capacity(1);
   svcs.push(make_service(deepseek_v3(), 1.0f64, 8192, 512, 0.05f64, 5.0f64, 1.0f64, 1, 1024));
-  let two = Deploy { sku: h200(), domains: 2, gpd: 8, dp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 25000000000.0f64, lat: 0.000006f64 };
+  let two = Deploy { sku: h200(), domains: 2, gpd: 8, dp: 1, tp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 25000000000.0f64, lat: 0.000006f64 };
 
   // Two H200 nodes on two leaves, one request a second at batch 100. Per request: the all-to-all of
   // 512 decoded tokens (each token 8 experts x 7168 x 3 bytes x 58 layers = 9977856 bytes), the
@@ -1328,8 +1329,8 @@ fn test_network() -> i32 {
   let long = with_mode(make_service(deepseek_v3(), 2.4f64, 32768, 512, 0.06f64, 0.5f64, 1.0f64, 1, 1024), 1);
   let mut sv2 = Vec<Service>::with_capacity(1);
   sv2.push(long);
-  let one_node = Deploy { sku: h200(), domains: 1, gpd: 8, dp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 0.0f64, lat: 0.0f64 };
-  let b_node = Deploy { sku: b200(), domains: 1, gpd: 8, dp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 0.0f64, lat: 0.0f64 };
+  let one_node = Deploy { sku: h200(), domains: 1, gpd: 8, dp: 1, tp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 0.0f64, lat: 0.0f64 };
+  let b_node = Deploy { sku: b200(), domains: 1, gpd: 8, dp: 1, tp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 0.0f64, lat: 0.0f64 };
   let mut pp = hand_plan(&f, &sv2, 2, one_node, 100, 1, 0 - 1, 2.4f64);
   let c1 = Candidate { ok: 1, dep: b_node, batch: 0, step: 0.0f64, ttft: 0.1f64, rate: 100.0f64, cost_hr: 1.0f64, per_req: 0.0f64, xfer: 0.0f64, xnic: 0.0f64, xs: 0, xlat: 0.0f64 };
   pp.members.push(2);
@@ -1369,7 +1370,7 @@ fn test_network() -> i32 {
   add_domain(&mut h3, hgx8(h200()), 0);
   add_domain(&mut h3, hgx8(h200()), 1);
   wire(&mut h3, 2.0f64);
-  let three = Deploy { sku: h200(), domains: 3, gpd: 8, dp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 25000000000.0f64, lat: 0.000006f64 };
+  let three = Deploy { sku: h200(), domains: 3, gpd: 8, dp: 1, tp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: 25000000000.0f64, lat: 0.000006f64 };
   let mut p3 = new_plan(&h3, &svcs);
   let c3 = Candidate { ok: 1, dep: three, batch: 100, step: 0.04f64, ttft: 0.1f64, rate: 100.0f64, cost_hr: 1.0f64, per_req: 0.0f64, xfer: 0.0f64, xnic: 0.0f64, xs: 0, xlat: 0.0f64 };
   p3.members.push(0);
@@ -1398,6 +1399,318 @@ fn test_network() -> i32 {
   return failed;
 }
 
+// ---------------------------------------------------------------------------------------------
+// 11. Kimi K3.1 Pro: KDA and DSA layers, latent experts in MXFP4
+
+fn kdep(size : i32, dp : i32, tp : i32, kb : f64) -> Deploy {
+  return Deploy { sku: b200(), domains: 1, gpd: size, dp: dp, tp: tp, cp: 1, wb: 2.0f64, kb: kb, cross: 0.0f64, lat: 0.0f64 };
+}
+
+fn test_kimi() -> i32 {
+  let mut failed = 0;
+  let k = kimi_k3_1_pro();
+  let giga = 1000000000.0f64;
+  // Published: 2.8T total and 104B active.
+  failed += expect(close(total_params(k), 2800.0f64 * giga, 0.01f64), "Kimi K3.1 Pro total is within 1% of 2.8T");
+  failed += expect(close(active_params(k), 104.0f64 * giga, 0.005f64), "Kimi K3.1 Pro active is within 0.5% of 104B");
+  // From the checkpoint: its MXFP4 tensors hold 2722740830208 weights, 92 layers of 896 experts
+  // of 3 * 3584 * 3072. Its bf16 text tensors hold 56906645504 weights without the norms.
+  failed += expect(routed_params(k) == 2722740830208.0f64, "the routed experts of Kimi K3.1 Pro are 2722740830208 numbers");
+  failed += expect(dense_part(k) == 56906645504.0f64, "Kimi K3.1 Pro without its routed experts is 56906645504 numbers");
+  // By hand, from the tensor shapes. A DSA layer: the MLA matrices, the output gate and the
+  // indexer. A KDA layer: q, k, v, the gate and the output (5 * 7168 * 12288), the beta of each
+  // head, and the decay of rank 128.
+  failed += expect(attn_params(k) == 239632384.0f64, "a DSA layer of Kimi K3.1 Pro is 239632384 numbers");
+  failed += expect(lin_params(k) == 443580416.0f64, "a KDA layer of Kimi K3.1 Pro is 443580416 numbers");
+  failed += expect(kv_elems(k) == 24.0f64 * 704.0f64, "the cache of a Kimi token is 24 layers of 512 + 64 + 128 numbers");
+  failed += expect(state_bytes(k) == 69.0f64 * 96.0f64 * 17536.0f64 * 4.0f64, "the KDA state of a sequence is 69 * 96 * (128 * 128 + 3 * 128 * 3) f32 numbers");
+  // Replicas of 32 GPUs, attention in 4 groups of 8. Four sequences are one a group, and a
+  // sequence's state is cut by heads over the 8 GPUs of its group.
+  let d = kdep(32, 1, 8, 1.0f64);
+  let st = state_bytes(k) / 8.0f64;
+  failed += expect(close(kv_bytes(k, d, 4, 100000), 100000.0f64 * kv_elems(k) + st, 0.000000000001f64), "the cache holds every position, and the state once");
+  failed += expect(close(kv_read_bytes(k, d, 4, 1000), 1000.0f64 * kv_elems(k) + 2.0f64 * st, 0.000000000001f64), "a step reads a short context whole, and reads and writes the state");
+  failed += expect(close(kv_read_bytes(k, d, 4, 100000), (2048.0f64 * 576.0f64 + 100000.0f64 * 128.0f64) * 24.0f64 + 2.0f64 * st, 0.000000000001f64), "a step reads 2048 positions of a long context, and the index key of every position");
+  failed += expect(close(weight_bytes(k, d), 2722740830208.0f64 * 0.53125f64 / 32.0f64 + 56906645504.0f64 * 2.0f64 / 8.0f64, 0.000000000001f64), "each GPU holds a 32nd of the MXFP4 experts and an 8th of the bf16 rest");
+  failed += expect(close(weight_bytes(k, kdep(32, 1, 32, 1.0f64)), weight_bytes(k, kdep(32, 0, 1, 1.0f64)), 0.000000000001f64), "one attention group of all 32 GPUs holds what tensor parallel attention holds");
+  // On a machine of arithmetic only, an fp8 rate twice the bf16 rate takes half the time of the
+  // routed experts' arithmetic away from a prefill, and nothing else.
+  let fast = Sku { name: "toy-fp8", hbm: big(), hbm_bw: big(), bf16: 1000000000000000.0f64, fp8: 2000000000000000.0f64, nvlink: big(), nic: big(), cost: 1.0f64 };
+  let a = Deploy { sku: fast, domains: 1, gpd: 8, dp: 1, tp: 1, cp: 1, wb: 2.0f64, kb: 2.0f64, cross: 0.0f64, lat: 0.0f64 };
+  let b = Deploy { sku: toy_flops(), domains: 1, gpd: 8, dp: 1, tp: 1, cp: 1, wb: 2.0f64, kb: 2.0f64, cross: 0.0f64, lat: 0.0f64 };
+  let routed = 2.0f64 * active_routed_params(k) * 1000.0f64 / 8.0f64;
+  failed += expect(close(prefill_time(k, b, 1000) - prefill_time(k, a, 1000), routed / 800000000000000.0f64, 0.000000001f64), "the MXFP4 experts run at the fp8 rate");
+  // A step never gets shorter with a bigger batch or a longer context.
+  let mut ok = true;
+  let mut last = 0.0f64;
+  let mut bt = 1;
+  while bt <= 512 {
+    let t = decode_step(k, d, bt, 8192);
+    ok = ok && t >= last;
+    last = t;
+    bt = bt * 2;
+  }
+  last = 0.0f64;
+  let ctx = [1000, 2048, 3000, 100000, 1000000];
+  for i in 0..5 {
+    let t = decode_step(k, d, 32, ctx[i]);
+    ok = ok && t >= last;
+    last = t;
+  }
+  failed += expect(ok, "a Kimi decode step grows with the batch and the context");
+  show("models_kimi", total_params(k), active_params(k), kv_elems(k));
+  show("kimi_layers", attn_params(k), lin_params(k), state_bytes(k));
+  show("kimi_reads", kv_read_bytes(k, d, 4, 1000), kv_read_bytes(k, d, 4, 100000), kv_bytes(k, d, 4, 100000));
+  show("cost_kimi_slice", weight_bytes(k, d), decode_step(k, d, 256, 34768), prefill_time_hit(k, d, 32768, 0.635f64));
+  let t72 = kdep(72, 0, 1, 2.0f64);
+  show("cost_kimi_tp", weight_bytes(k, t72), decode_step(k, t72, 64, 2000), prefill_time_hit(k, t72, 1300, 0.3f64));
+  let r2 = Deploy { sku: b200(), domains: 2, gpd: 72, dp: 1, tp: 2, cp: 1, wb: 2.0f64, kb: 1.0f64, cross: 50000000000.0f64, lat: 0.000004f64 };
+  show("cost_kimi_racks", kv_read_bytes(k, r2, 3000, 34768), decode_step(k, r2, 3000, 34768), prefill_time_hit(k, r2, 32768, 0.635f64));
+  return failed;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 12. The campus: the most sessions a campus of identical racks serves
+
+fn small_campus(racks : i32) -> Campus {
+  let mut f = new_fleet();
+  for i in 0..4 {
+    add_domain(&mut f, nvl72(b200()), i / 2);
+  }
+  wire(&mut f, 1.0f64);
+  return campus_of(&f, racks);
+}
+
+// The traffic of examples/campus.vx.
+fn campus_mix() -> Vec<Mix> {
+  let k = kimi_k3_1_pro();
+  let chat = with_mode(with_hit(make_service(k, 1.0f64, 1300, 572, 0.03f64, 0.9f64, 2.0f64, 1, 4096), 0.3f64), 2);
+  let coding = with_mode(with_hit(make_service(k, 1.0f64, 32768, 4000, 0.1f64, 30.0f64, 2.0f64, 1, 4096), 0.635f64), 2);
+  let mut mix = Vec<Mix>::with_capacity(2);
+  mix.push(make_mix(chat, 0.5f64, 3.0f64));
+  mix.push(make_mix(coding, 0.5f64, 22.0f64));
+  return mix;
+}
+
+// Every way to serve a class: each co-located layout, and each decode layout with each prefill
+// layout priced for it.
+fn all_ways(t : &Tables, dep : Deploy) -> Vec<Way> {
+  let mut out = Vec<Way>::with_capacity(64);
+  for i in 0..t.co.len() {
+    out.push(Way { mode: 0, main: t.co.get(i), pre: t.co.get(i), main_racks: 0, pre_racks: 0, need: 0.0f64 });
+  }
+  for i in 0..t.dec.len() {
+    let d = t.dec.get(i);
+    for j in 0..t.pre.len() {
+      let p = t.pre.get(j);
+      if p.peer_kb == d.cand.dep.kb && p.peer_xs == gpus(d.cand.dep) && p.cand.dep.kb == d.cand.dep.kb {
+        out.push(Way { mode: 1, main: d, pre: p, main_racks: 0, pre_racks: 0, need: 0.0f64 });
+      }
+    }
+  }
+  return out;
+}
+
+fn way_racks(w : Way, need : f64, big : i32) -> i32 {
+  if w.mode == 0 {
+    return racks_for(w.main, need, big);
+  }
+  return racks_for(w.main, need, big) + racks_for(w.pre, need, big);
+}
+
+fn pair_fits(a : Way, b : Way, mix : &Vec<Mix>, rate : f64, racks : i32) -> bool {
+  let m0 = mix.get(0);
+  let m1 = mix.get(1);
+  let big = racks + 1;
+  return way_racks(a, m0.share * m0.calls * rate, big) + way_racks(b, m1.share * m1.calls * rate, big) <= racks;
+}
+
+// The largest rate over every pair of ways, each pair found by its own bisection.
+fn brute_rate(c : &Campus, mix : &Vec<Mix>, tabs : &Vec<Tables>, dep : Deploy) -> f64 {
+  let wa = all_ways(tabs.get_ref(0), dep);
+  let wb = all_ways(tabs.get_ref(1), dep);
+  let mut best = 0.0f64;
+  for i in 0..wa.len() {
+    for j in 0..wb.len() {
+      let a = wa.get(i);
+      let b = wb.get(j);
+      // A pair that does not fit at the best rate so far cannot beat it.
+      if best == 0.0f64 || pair_fits(a, b, mix, best, c.racks) {
+        let mut lo = 0.0f64;
+        let mut hi = 1.0f64;
+        while pair_fits(a, b, mix, hi, c.racks) && hi < 1000000000000.0f64 {
+          lo = hi;
+          hi = hi * 2.0f64;
+        }
+        for _i in 0..60 {
+          let mid = (lo + hi) / 2.0f64;
+          if pair_fits(a, b, mix, mid, c.racks) {
+            lo = mid;
+          } else {
+            hi = mid;
+          }
+        }
+        if lo > best {
+          best = lo;
+        }
+      }
+    }
+  }
+  return best;
+}
+
+fn print_campus_pools(tag : *const i8, p : &CampusPlan) -> void {
+  for k in 0..p.ways.len() {
+    let w = p.ways.get(k);
+    if w.mode == 0 {
+      print_pool_of(tag, k, 0, w.main.cand);
+    }
+    if w.mode == 1 {
+      print_pool_of(tag, k, 2, w.main.cand);
+      print_pool_of(tag, k, 1, w.pre.cand);
+    }
+  }
+  return;
+}
+
+// A pool in the format of print_plan, with the attention group at the end.
+fn print_pool_of(tag : *const i8, k : i32, role : i32, c : Candidate) -> void {
+  print!(tag);
+  print!(": ");
+  print!(k);
+  print!(" ");
+  print!(role);
+  print!(" ");
+  print!(c.dep.sku.name);
+  print!(" ");
+  print!(c.dep.domains);
+  print!(" ");
+  print!(c.dep.gpd);
+  print!(" ");
+  print!(c.dep.dp);
+  print!(" ");
+  print!(c.dep.cp);
+  print!(" ");
+  print!(c.dep.wb);
+  print!(" ");
+  print!(c.dep.kb);
+  print!(" ");
+  print!(c.dep.cross);
+  print!(" ");
+  print!(c.dep.lat);
+  print!(" ");
+  print!(c.batch);
+  print!(" ");
+  print!(c.step);
+  print!(" ");
+  print!(c.ttft);
+  print!(" ");
+  print!(c.xfer);
+  print!(" ");
+  print!(c.xnic);
+  print!(" ");
+  print!(c.xs);
+  print!(" ");
+  print!(c.xlat);
+  print!(" ");
+  print!(c.dep.tp);
+  print!("\n");
+  return;
+}
+
+// Does every pool of the plan serve its class's calls, and do the racks add up.
+fn plan_serves(c : &Campus, p : &CampusPlan) -> bool {
+  let mut ok = true;
+  let mut used = 0;
+  for k in 0..p.ways.len() {
+    let w = p.ways.get(k);
+    ok = ok && w.mode >= 0;
+    let mut pools = 1;
+    if w.mode == 1 {
+      pools = 2;
+    }
+    for x in 0..pools {
+      let mut ch = w.main;
+      let mut racks = w.main_racks;
+      if x == 1 {
+        ch = w.pre;
+        racks = w.pre_racks;
+      }
+      let mut replicas = racks * ch.per_rack;
+      if ch.racks_per > 1 {
+        replicas = racks / ch.racks_per;
+      }
+      ok = ok && ch.cand.ok == 1 && fl(replicas) * ch.cand.rate >= w.need * (1.0f64 - 0.000000001f64);
+      used = used + racks;
+    }
+  }
+  return ok && used == p.racks && used <= c.racks;
+}
+
+fn test_campus() -> i32 {
+  let mut failed = 0;
+  // Whole replicas on whole racks: 13 calls a second at 2 a replica is 7 replicas, 3 racks of
+  // 3 replicas; replicas of 2 racks take 2 racks each.
+  let dep = kdep(24, 1, 1, 2.0f64);
+  let mut ch = Choice { cand: Candidate { ok: 1, dep: dep, batch: 1, step: 0.0f64, ttft: 0.0f64, rate: 2.0f64, cost_hr: 0.0f64, per_req: 0.0f64, xfer: 0.0f64, xnic: 0.0f64, xs: 0, xlat: 0.0f64 }, per_rack: 3, racks_per: 1, peer_kb: 0.0f64, peer_xs: 0 };
+  failed += expect(racks_for(ch, 13.0f64, 100) == 3 && racks_for(ch, 12.0f64, 100) == 2 && racks_for(ch, 0.0f64, 100) == 0, "13 calls a second need 3 racks of 3 replicas, 12 need 2, none need none");
+  ch.per_rack = 1;
+  ch.racks_per = 2;
+  failed += expect(racks_for(ch, 5.0f64, 100) == 6 && racks_for(ch, 500.0f64, 100) == 100, "5 calls a second need 3 replicas of 2 racks; too many need more than the campus");
+
+  // Every pair of ways, tried one by one, serves no more than the search finds, and one pair
+  // serves that much. The layouts are cut to attention groups of 4 to keep the pairs few.
+  let mix = campus_mix();
+  let c = small_campus(12);
+  let lim = Limits { size: 0, dp: 1, tp: 4 };
+  let tabs = all_tables(&c, &mix, lim, lim);
+  let best = best_rate(&c, &mix, &tabs);
+  let brute = brute_rate(&c, &mix, &tabs, dep);
+  failed += expect(best.rate > 0.0f64 && close(best.rate, brute, 0.00000001f64), "the search finds the best rate of every pair of ways on 12 racks");
+  failed += expect(fits_campus(&c, &mix, &tabs, best.rate) && !fits_campus(&c, &mix, &tabs, best.rate * 1.000001f64), "the rate found fits, and a millionth more does not");
+  failed += expect(plan_serves(&c, &best), "every pool serves its calls, and the racks add up");
+
+  // One more rack never serves less.
+  let c13 = small_campus(13);
+  let tabs13 = all_tables(&c13, &mix, lim, lim);
+  failed += expect(best_rate(&c13, &mix, &tabs13).rate >= best.rate, "13 racks serve at least what 12 do");
+
+  // A split in advance can only cost rate. Split as the best plan is, it costs none when every
+  // class is served on pools.
+  let mut pre = 0;
+  let mut dec = 0;
+  let mut pooled = true;
+  for k in 0..best.ways.len() {
+    let w = best.ways.get(k);
+    pooled = pooled && w.mode == 1;
+    pre = pre + w.pre_racks;
+    dec = dec + w.main_racks;
+  }
+  let own = best_split(&c, &mix, &tabs, pre, dec);
+  let skew = best_split(&c, &mix, &tabs, 2, 10);
+  failed += expect(own.rate <= best.rate * (1.0f64 + 0.00000001f64) && skew.rate <= best.rate * (1.0f64 + 0.00000001f64), "a split in advance serves no more than the best plan");
+  failed += expect(!pooled || close(own.rate, best.rate, 0.00000001f64), "the best plan's own split serves its rate");
+  failed += expect(plan_serves(&c, &skew), "every pool of a split plan serves its calls");
+  let mut skew_pre = 0;
+  let mut skew_dec = 0;
+  for k in 0..skew.ways.len() {
+    let w = skew.ways.get(k);
+    skew_pre = skew_pre + w.pre_racks;
+    skew_dec = skew_dec + w.main_racks;
+  }
+  failed += expect(skew.ways.len() == 2 && skew_pre <= 2 && skew_dec <= 10, "a split plan of 2 prefill and 10 decode racks keeps to them");
+
+  // The whole search, on the example's campus of 2304 racks.
+  let full = small_campus(2304);
+  let p = best_campus(&full, &mix, any_layout(), any_layout());
+  failed += expect(plan_serves(&full, &p) && p.racks <= 2304, "the plan of the example's campus serves its calls on 2304 racks");
+  print_campus_pools("campus", &best);
+  print_campus_pools("campus", &skew);
+  print_campus_pools("campus", &p);
+  show("campus_rates", best.rate, skew.rate, p.rate);
+  return failed;
+}
+
 fn main() -> i32 {
   let mut failed = 0;
   failed += test_models();
@@ -1411,6 +1724,8 @@ fn main() -> i32 {
   failed += test_spec();
   failed += test_network();
   failed += test_pipeline();
+  failed += test_kimi();
+  failed += test_campus();
   if failed == 0 {
     print!("ok\n");
   }

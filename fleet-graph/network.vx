@@ -97,7 +97,7 @@ pub fn leaf_traffic(f : &Fleet, svcs : &Vec<Service>, p : &Plan, eg : &mut Vec<f
       for j in 0..p.places.len() {
         let q = p.places.get(j);
         if q.svc == pl.svc && q.role == 2 {
-          let bytes = fl(s.prompt) * kv_elems(s.model) * pl.cand.dep.kb * pl.served * q.served / pool;
+          let bytes = handoff_bytes(s, pl.cand.dep.kb) * pl.served * q.served / pool;
           add_flow(f, p, pl.mstart, pl.mcount, q.mstart, q.mcount, bytes, eg, ing);
         }
       }

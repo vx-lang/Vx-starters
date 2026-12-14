@@ -3,16 +3,20 @@
 // overhead for each layer. Nothing here is measured. The efficiency factors below are guesses of
 // the usual size; change them to what you measure.
 //
-// A deployment is a group of whole domains (so `domains * gpus_per_domain` GPUs) that hold one
-// copy of the model:
+// A deployment is a group of GPUs that hold one copy of the model: whole domains
+// (`domains * gpus_per_domain` GPUs), or a slice of one domain (`domains` = 1 and `gpd` the GPUs
+// of the slice, which still talk over the domain's NVLink):
 //
 //   * the routed experts are spread evenly over all GPUs (expert parallelism);
-//   * attention is either data parallel (`dp` = 1: every GPU holds all the attention weights and
-//     serves its own sequences, as DeepSeek's deployment does) or tensor parallel (`dp` = 0: heads
-//     are split; an MLA latent cannot be, so every GPU keeps the whole cache);
+//   * attention is either data parallel (`dp` = 1) or tensor parallel over the whole group
+//     (`dp` = 0: heads are split; an MLA latent cannot be, so every GPU keeps the whole cache).
+//     Data parallel attention runs in groups of `tp` GPUs: each group holds one copy of the
+//     attention weights, splits it by heads, and serves its own sequences. `tp` = 1 is DeepSeek's
+//     deployment, where every GPU holds all the attention weights;
 //   * the KV cache of a sequence may be cut into `cp` pieces over `cp` GPUs (context parallelism),
 //     which is what makes a sequence of a million tokens fit;
 //   * weights are `wb` bytes each (2 = bf16, 1 = fp8, 0.5 = int4) and cache entries `kb` bytes.
+//     A model whose checkpoint fixes the format of its routed experts (`ewb`) keeps it.
 //
 // Routing is taken as uniform: a step of b tokens touches E * (1 - (1 - k/E)^b) of the E experts of
 // a layer, and the tokens are spread evenly over the experts' GPUs. A real router is not uniform,
@@ -26,8 +30,9 @@ import fleet_graph::model;
 struct Deploy {
   sku : Sku,
   domains : i32,
-  gpd : i32,           // GPUs in each domain
+  gpd : i32,           // GPUs in each domain, or in the slice of one domain
   dp : i32,
+  tp : i32,            // with dp = 1: the GPUs that share one copy of the attention weights
   cp : i32,
   wb : f64,
   kb : f64,
@@ -66,6 +71,14 @@ pub fn gpus(d : Deploy) -> i32 {
   return d.domains * d.gpd;
 }
 
+// The GPUs that hold one copy of the attention weights.
+pub fn att_group(d : Deploy) -> i32 {
+  if d.dp == 1 {
+    return d.tp;
+  }
+  return gpus(d);
+}
+
 fn peak(d : Deploy) -> f64 {
   if d.wb <= 1.0f64 && d.sku.fp8 > 0.0f64 {
     return d.sku.fp8;
@@ -73,21 +86,64 @@ fn peak(d : Deploy) -> f64 {
   return d.sku.bf16;
 }
 
+// Bytes of a routed expert weight: the checkpoint's format if it fixes one.
+pub fn expert_wb(m : Model, d : Deploy) -> f64 {
+  if m.ewb > 0.0f64 {
+    return m.ewb;
+  }
+  return d.wb;
+}
+
+// The rate of the experts' arithmetic. Experts of one byte or less a weight (fp8, or MXFP4 with
+// fp8 activations) run at the fp8 rate where the GPU has one.
+fn expert_peak(m : Model, d : Deploy) -> f64 {
+  if expert_wb(m, d) <= 1.0f64 && d.sku.fp8 > 0.0f64 {
+    return d.sku.fp8;
+  }
+  return d.sku.bf16;
+}
+
+// Seconds of arithmetic for `flops` of attention and `tokens` tokens through the weights, on `g`
+// GPUs: the routed experts at their own rate and the rest at the deployment's.
+fn compute_time(m : Model, d : Deploy, active : f64, tokens : f64, attn : f64, g : f64) -> f64 {
+  if m.ewb == 0.0f64 {
+    return (2.0f64 * active * tokens / g + attn) / (peak(d) * mfu());
+  }
+  let routed = 2.0f64 * active_routed_params(m) * tokens / g;
+  let rest = 2.0f64 * (active - active_routed_params(m)) * tokens / g + attn;
+  return rest / (peak(d) * mfu()) + routed / (expert_peak(m, d) * mfu());
+}
+
 // Sequences each group of GPUs that shares a cache holds, for b sequences in all.
 fn seqs_per_group(d : Deploy, b : i32) -> f64 {
   if d.dp == 1 {
-    let groups = gpus(d) / d.cp;
+    let groups = gpus(d) / (d.cp * d.tp);
     return fl((b + groups - 1) / groups);
   }
   return fl(b);
 }
 
-// How many pieces a sequence's cache is cut into.
+// How many pieces a sequence's cache is cut into: by context, and by KV heads where the
+// attention is split by heads (an MLA latent is not).
 fn kv_shard(m : Model, d : Deploy) -> f64 {
-  if d.dp == 1 || m.attn == 0 {
+  if m.attn == 0 {
     return fl(d.cp);
   }
-  return fl(d.cp) * fl(min_i(gpus(d) / d.cp, m.kv_heads));
+  let mut split = d.tp;
+  if d.dp == 0 {
+    split = gpus(d) / d.cp;
+  }
+  return fl(d.cp) * fl(min_i(split, m.kv_heads));
+}
+
+// How many pieces a sequence's KDA state is cut into: by heads, over the GPUs of its attention
+// group, and spread over the GPUs of its context split.
+fn state_shard(m : Model, d : Deploy) -> f64 {
+  let mut split = d.tp;
+  if d.dp == 0 {
+    split = gpus(d) / d.cp;
+  }
+  return fl(d.cp) * fl(min_i(split, m.lin_heads));
 }
 
 fn min_i(a : i32, b : i32) -> i32 {
@@ -100,16 +156,38 @@ fn min_i(a : i32, b : i32) -> i32 {
 // Weight bytes on each GPU.
 pub fn weight_bytes(m : Model, d : Deploy) -> f64 {
   let g = fl(gpus(d));
-  let routed = routed_params(m) * d.wb / g;
-  if d.dp == 1 {
-    return routed + dense_part(m) * d.wb;
-  }
-  return routed + dense_part(m) * d.wb / g;
+  let routed = routed_params(m) * expert_wb(m, d) / g;
+  return routed + dense_part(m) * d.wb / fl(att_group(d));
 }
 
-// KV cache bytes on each GPU for b sequences of s tokens.
+// The KDA state bytes on each GPU for one sequence of its group.
+fn state_per_gpu(m : Model, d : Deploy) -> f64 {
+  if m.lin_layers == 0 {
+    return 0.0f64;
+  }
+  return state_bytes(m) / state_shard(m, d);
+}
+
+// KV cache and KDA state bytes on each GPU for b sequences of s tokens.
 pub fn kv_bytes(m : Model, d : Deploy, b : i32, s : i32) -> f64 {
-  return seqs_per_group(d, b) * fl(s) * kv_elems(m) * d.kb / kv_shard(m, d);
+  let cache = seqs_per_group(d, b) * fl(s) * kv_elems(m) * d.kb / kv_shard(m, d);
+  if m.lin_layers == 0 {
+    return cache;
+  }
+  return cache + seqs_per_group(d, b) * state_per_gpu(m, d);
+}
+
+// Bytes of cache and state a decode step reads on each GPU for b sequences of s tokens. A full
+// cache is read whole. A DSA layer reads `topk_pos` positions and the indexer's key of every
+// position, and a KDA layer reads its state and writes it back.
+pub fn kv_read_bytes(m : Model, d : Deploy, b : i32, s : i32) -> f64 {
+  if m.topk_pos == 0 && m.lin_layers == 0 {
+    return kv_bytes(m, d, b, s);
+  }
+  let idx = index_elems(m);
+  let att = kv_elems(m) - idx;
+  let cache = (read_positions(m, fl(s)) * att + fl(s) * idx) * d.kb / kv_shard(m, d);
+  return seqs_per_group(d, b) * (cache + 2.0f64 * state_per_gpu(m, d));
 }
 
 // Does it fit: weights plus cache within the usable part of HBM.
@@ -132,18 +210,18 @@ fn group_bw(d : Deploy) -> f64 {
 }
 
 // Bytes each GPU sends and receives in the all-to-all of one MoE layer for `tokens` tokens spread over
-// the group (dispatch and combine).
+// the group (dispatch and combine), in the width the experts work in.
 pub fn all_to_all_bytes(m : Model, d : Deploy, tokens : f64) -> f64 {
   let per_gpu = tokens / fl(gpus(d));
   let mut dispatch = 2.0f64;
-  if d.wb <= 1.0f64 {
+  if expert_wb(m, d) <= 1.0f64 {
     dispatch = 1.0f64;
   }
-  return per_gpu * fl(m.topk) * fl(m.hidden) * (dispatch + 2.0f64);
+  return per_gpu * fl(m.topk) * fl(moe_dim(m)) * (dispatch + 2.0f64);
 }
 
 // Time of the all-to-all (send to the experts' GPUs and back) of one MoE layer for `tokens` tokens
-// spread over the group. Dispatch is one byte per number with fp8 weights, otherwise two; the
+// spread over the group. Dispatch is one byte per number with fp8 experts, otherwise two; the
 // combine is bf16.
 fn all_to_all(m : Model, d : Deploy, tokens : f64) -> f64 {
   let g = fl(gpus(d));
@@ -166,6 +244,22 @@ fn all_reduce(d : Deploy, bytes : f64) -> f64 {
   return t;
 }
 
+// Time of a ring all-reduce of `bytes` bytes over each attention group of `tp` GPUs (all of them at
+// once). A group inside one domain uses NVLink; a larger one crosses the network.
+fn group_all_reduce(d : Deploy, bytes : f64) -> f64 {
+  let n = fl(d.tp);
+  if d.tp <= d.gpd {
+    return 2.0f64 * (n - 1.0f64) / n * bytes / (d.sku.nvlink * comm_eff());
+  }
+  return 2.0f64 * (n - 1.0f64) / n * bytes / group_bw(d) + 2.0f64 * d.lat;
+}
+
+// Attention arithmetic of one decode query with s tokens before it, all layers.
+fn attn_flops(m : Model, s : i32) -> f64 {
+  let full = fl(full_layers(m)) * (read_positions(m, fl(s)) * pair_flops(m, 1) + fl(s) * index_flops(m));
+  return full + fl(m.lin_layers) * lin_flops(m, 1);
+}
+
 // Seconds for one decode step: every one of b sequences, each with s tokens of context, gets one
 // token.
 pub fn decode_step(m : Model, d : Deploy, b : i32, s : i32) -> f64 {
@@ -180,27 +274,26 @@ pub fn decode_step_spec(m : Model, d : Deploy, b : i32, s : i32, t : f64) -> f64
   let bf = fl(b);
   let tok = bf * t;
   // Memory: the experts touched, the weights always read, the cache.
-  let routed_read = fl(moe_layers(m)) * touched(m, tok) / g * expert_params(m) * d.wb;
-  let mut resident = resident_params(m) * d.wb;
-  if d.dp == 0 {
-    resident = resident / g;
-  }
-  let mem = (routed_read + resident + kv_bytes(m, d, b, s)) / (d.sku.hbm_bw * mem_eff());
+  let routed_read = fl(moe_layers(m)) * touched(m, tok) / g * expert_params(m) * expert_wb(m, d);
+  let resident = resident_params(m) * d.wb / fl(att_group(d));
+  let mem = (routed_read + resident + kv_read_bytes(m, d, b, s)) / (d.sku.hbm_bw * mem_eff());
   // Arithmetic: the weights each token uses, and attention over the cache.
-  let mut attn = tok * fl(s) * fl(m.layers) * pair_flops(m, 1) / g;
+  let mut attn = tok * attn_flops(m, s) / g;
   if d.dp == 1 {
-    attn = seqs_per_group(d, b) * t * fl(s) / fl(d.cp) * fl(m.layers) * pair_flops(m, 1);
+    attn = seqs_per_group(d, b) * t * attn_flops(m, s) / fl(d.cp) / fl(d.tp);
   }
-  let flops = 2.0f64 * active_params(m) * tok / g + attn;
-  let comp = flops / (peak(d) * mfu());
+  let comp = compute_time(m, d, active_params(m), tok, attn, g);
   // Communication, layer by layer.
   let mut comm = fl(moe_layers(m)) * all_to_all(m, d, tok);
   if d.dp == 0 {
     comm = comm + fl(m.layers) * all_reduce(d, tok * fl(m.hidden) * 2.0f64);
   }
+  if d.dp == 1 && d.tp > 1 {
+    comm = comm + fl(m.layers) * group_all_reduce(d, seqs_per_group(d, b) * t * fl(m.hidden) * 2.0f64);
+  }
   if d.cp > 1 {
     let partial = seqs_per_group(d, b) * t * fl(m.heads) * fl(out_dim(m) + 2) * 4.0f64;
-    comm = comm + fl(m.layers) * (fl(d.cp - 1) / fl(d.cp) * partial / group_bw(d) + 2.0f64 * d.lat);
+    comm = comm + fl(full_layers(m)) * (fl(d.cp - 1) / fl(d.cp) * partial / group_bw(d) + 2.0f64 * d.lat);
   }
   return mem.max(comp) + comm + fl(m.layers) * layer_overhead();
 }
@@ -219,19 +312,20 @@ pub fn prefill_time_hit(m : Model, d : Deploy, n : i32, hit : f64) -> f64 {
   let nf = fl(n);
   let fresh = nf * (1.0f64 - hit);
   let old = nf - fresh;
-  let flops = 2.0f64 * layer_active_params(m) * fresh + (fresh * old + fresh * fresh / 2.0f64) * fl(m.layers) * pair_flops(m, 0);
-  let comp = flops / (g * peak(d) * mfu());
-  let mut resident = resident_params(m) * d.wb;
-  if d.dp == 0 {
-    resident = resident / g;
-  }
-  let mem = (routed_params(m) * d.wb / g + resident) / (d.sku.hbm_bw * mem_eff());
+  let full = causal_pairs(m, old, nf) * pair_flops(m, 0) + (fresh * old + fresh * fresh / 2.0f64) * index_flops(m);
+  let attn = (fl(full_layers(m)) * full + fresh * fl(m.lin_layers) * lin_flops(m, 0)) / g;
+  let comp = compute_time(m, d, layer_active_params(m), fresh, attn, g);
+  let resident = resident_params(m) * d.wb / fl(att_group(d));
+  let mem = (routed_params(m) * expert_wb(m, d) / g + resident) / (d.sku.hbm_bw * mem_eff());
   let mut comm = fl(moe_layers(m)) * all_to_all(m, d, fresh);
   if d.dp == 0 {
     comm = comm + fl(m.layers) * all_reduce(d, fresh * fl(m.hidden) * 2.0f64);
   }
+  if d.dp == 1 && d.tp > 1 {
+    comm = comm + fl(m.layers) * group_all_reduce(d, fresh * fl(d.tp) / g * fl(m.hidden) * 2.0f64);
+  }
   // Gathering the cache of the new tokens: each GPU needs the other pieces of every layer.
-  let kv_layer = fresh * kv_elems(m) / fl(m.layers) * d.kb;
-  comm = comm + fl(m.layers) * ((g - 1.0f64) / g * kv_layer / group_bw(d) + 2.0f64 * d.lat);
+  let kv_layer = fresh * kv_elems(m) / fl(full_layers(m)) * d.kb;
+  comm = comm + fl(full_layers(m)) * ((g - 1.0f64) / g * kv_layer / group_bw(d) + 2.0f64 * d.lat);
   return mem.max(comp) + comm + fl(m.layers) * layer_overhead();
 }
