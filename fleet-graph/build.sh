@@ -5,8 +5,9 @@
 #   ./build.sh                 run it
 #   VX_HOME=<dir> ./build.sh   use a toolchain other than ~/.vx/current
 #
-# Needs Vx newer than v0.0.3 (built from main at 39a12e0a or later), and python3. The compiler
-# checks run `vxc --machine` against the fleet/ machine files of the toolchain.
+# Needs Vx v0.0.5 or later, and python3. The compiler checks run `vxc --machine` against the
+# fleet/ machine files of the toolchain. The modules import each other as `fleet_graph::<name>`,
+# and `--package fleet_graph=.` says where that is, so a program in examples/ finds them too.
 
 set -euo pipefail
 
@@ -14,7 +15,7 @@ cd "$(dirname "$0")"
 VX_HOME="${VX_HOME:-$HOME/.vx/current}"
 
 # 1. Run it. The program returns the number of failed checks, and prints "ok" when there are none.
-out="$("$VX_HOME/bin/vxc" -a run-jit test.vx 2> /dev/null | grep -v '^\[' || true)"
+out="$("$VX_HOME/bin/vxc" -a run-jit --package fleet_graph=. test.vx 2> /dev/null | grep -v '^\[' || true)"
 echo "$out"
 if ! echo "$out" | grep -qx 'ok'; then
   echo "FAIL" >&2
@@ -29,21 +30,21 @@ echo "$out" | python3 -I check.py
 #    program for each, compiles it against the machine file of the SKU and compares.
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
-"$VX_HOME/bin/vxc" -a run-jit emit.vx 2> /dev/null | grep -v '^\[' > "$scratch/lines"
+"$VX_HOME/bin/vxc" -a run-jit --package fleet_graph=. emit.vx 2> /dev/null | grep -v '^\[' > "$scratch/lines"
 python3 -I admit.py "$VX_HOME" "$scratch" < "$scratch/lines"
 
 # 4. The example: a datacenter and four services, planned and reported. Its numbers must add up.
-"$VX_HOME/bin/vxc" -a run-jit examples/datacenter.vx 2> /dev/null | grep -v '^\[' > "$scratch/report"
+"$VX_HOME/bin/vxc" -a run-jit --package fleet_graph=. examples/datacenter.vx 2> /dev/null | grep -v '^\[' > "$scratch/report"
 cat "$scratch/report"
 python3 -I check_example.py < "$scratch/report"
 
 # 5. What to buy: the same planner over a grid of fleets. The table must add up.
-"$VX_HOME/bin/vxc" -a run-jit examples/procure.vx 2> /dev/null | grep -v '^\[' > "$scratch/procure"
+"$VX_HOME/bin/vxc" -a run-jit --package fleet_graph=. examples/procure.vx 2> /dev/null | grep -v '^\[' > "$scratch/procure"
 grep -E '^(fleets|  [0-9]+ racks|cheapest)' "$scratch/procure"
 python3 -I check_procure.py < "$scratch/procure"
 
 # 6. Does pipeline parallelism help decode? DeepSeek-V3 on 2 and 4 nodes, experts across the
 #    network or one stage a node, and a sweep of the network. The table must be consistent.
-"$VX_HOME/bin/vxc" -a run-jit examples/pipeline.vx 2> /dev/null | grep -v '^\[' > "$scratch/pipeline"
+"$VX_HOME/bin/vxc" -a run-jit --package fleet_graph=. examples/pipeline.vx 2> /dev/null | grep -v '^\[' > "$scratch/pipeline"
 cat "$scratch/pipeline"
 python3 -I check_pipeline.py < "$scratch/pipeline"

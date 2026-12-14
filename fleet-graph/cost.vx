@@ -20,8 +20,8 @@
 
 import core::convert;
 import core::num;
-import hw;
-import model;
+import fleet_graph::hw;
+import fleet_graph::model;
 
 struct Deploy {
   sku : Sku,

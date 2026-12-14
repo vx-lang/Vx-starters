@@ -40,10 +40,10 @@
 
 import core::convert;
 import core::num;
-import cost;
-import fleet;
-import hw;
-import model;
+import fleet_graph::cost;
+import fleet_graph::fleet;
+import fleet_graph::hw;
+import fleet_graph::model;
 import std::vec;
 
 struct Service {

@@ -17,6 +17,16 @@ Format: the project, the toolchain version, what happened, and what we did inste
   solves the hyphen problem of `gpu-llm-ops`: `--package scan_sort=../gpu-scan-sort` lets
   `hull.vx` say `import scan_sort::ops;`. The name of the package and its place are now a
   command-line argument, which is what a manifest would hold.
+- **fleet-graph, v0.0.5: a program in `examples/` cannot import the modules one directory up.**
+  A bare `import fleet;` looks only beside the file that `vxc` compiles, so
+  `examples/datacenter.vx` stopped with `Could not resolve import 'fleet'`. One `--package` for
+  each module name did not help. Every module now imports the others as `fleet_graph::<name>`,
+  and every `vxc` command in `build.sh` takes `--package fleet_graph=.`.
+- **fleet-graph, v0.0.5: `Tensor<i8>([rows, cols])` reads the shape as `i8` values.** The
+  programs that `admit.py` writes for the compiler checks failed with E3045 (`8192 does not fit
+  i8`), although the docs still accept that spelling
+  ([vx-lang/Vx#5259](https://github.com/vx-lang/Vx/issues/5259)). They now use
+  `Tensor<i8, [rows, cols]>::new()`.
 - **gpu-convex-hull, main a488cc3d: building Vx on an Apple Silicon Mac fails in an x86_64
   shell.** The editor's shell ran under Rosetta (`uname -m` gave `x86_64`). `cargo build` then
   failed to link (`libxcrun.dylib ... need 'x86_64'`), and `package.sh` stopped with `no release

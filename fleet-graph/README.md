@@ -139,8 +139,8 @@ machines with one limit, and `check.py` against Python.
 `examples/datacenter.vx` is the whole of the library in 30 lines of Vx: the fleet (two NVL72 racks,
 twelve H200 nodes, twenty-four A100-80 nodes, seven leaf switches with the spine links cut to half),
 five services (the chat services with speculation and half of each prompt cached, the agents with
-speculation and 60% cached), `schedule`, and the report. `vxc -a run-jit examples/datacenter.vx`
-prints:
+speculation and 60% cached), `schedule`, and the report.
+`vxc -a run-jit --package fleet_graph=. examples/datacenter.vx` prints:
 
 ```
 services (requests a second; cost in units an hour)
@@ -371,5 +371,6 @@ less sensitive to them than the throughput of either.
 
 ## Toolchain
 
-It needs Vx `main` newer than v0.0.3 (39a12e0a or later): `std::vec` and structs with `Copy`.
-No CUDA is needed. Run `./build.sh`; set `VX_HOME` for a toolchain other than `~/.vx/current`.
+It needs Vx v0.0.5 or later. No CUDA is needed. Run `./build.sh`; set `VX_HOME` for a toolchain
+other than `~/.vx/current`. The modules import each other as `fleet_graph::<name>`, so every
+`vxc` command takes `--package fleet_graph=.` from this directory.

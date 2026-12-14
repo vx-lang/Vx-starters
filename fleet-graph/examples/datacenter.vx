@@ -9,11 +9,11 @@
 
 import core::convert;
 import core::num;
-import fleet;
-import hw;
-import model;
-import plan;
-import report;
+import fleet_graph::fleet;
+import fleet_graph::hw;
+import fleet_graph::model;
+import fleet_graph::plan;
+import fleet_graph::report;
 import std::vec;
 
 fn main() -> i32 {

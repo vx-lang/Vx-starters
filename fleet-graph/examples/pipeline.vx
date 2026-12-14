@@ -13,11 +13,11 @@
 
 import core::convert;
 import core::num;
-import cost;
-import hw;
-import model;
-import pipeline;
-import report;
+import fleet_graph::cost;
+import fleet_graph::hw;
+import fleet_graph::model;
+import fleet_graph::pipeline;
+import fleet_graph::report;
 
 fn node(sku : Sku, nodes : i32) -> Deploy {
   let mut cross = 0.0f64;
