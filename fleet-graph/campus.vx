@@ -1,0 +1,661 @@
+// fleet-graph, campus: the most traffic a campus of identical racks serves, and the plan that
+// serves it. The scheduler in plan.vx is a greedy over a mixed fleet. On a campus whose racks are
+// all alike the question is smaller, and it has an exact answer within the cost model.
+//
+// Traffic is a mix of sessions. Each class of session has a share of the sessions, the number of
+// model calls a session makes, and a Service that describes one call: its prompt and output, its
+// targets, its prefix hits. At a rate of `rate` sessions a second, a class needs
+// share * calls * rate calls a second.
+//
+// A class is served co-located, or on a prefill pool and a decode pool. Each pool has one layout:
+// a replica of a slice of a rack, a whole rack or several racks; attention tensor parallel, or
+// data parallel in groups of `tp` GPUs; the weight and cache formats. A rack holds
+// floor(rack GPUs / slice GPUs) replicas of a slice, and a pool takes whole racks. A prefill
+// replica is priced against the decode layout it hands its cache to.
+//
+// For every layout the racks a pool needs grow with the rate. So the fewest racks a class needs,
+// over its ways and layouts, grows with the rate, and so does the sum over the classes. The largest
+// rate whose sum fits the campus is found by bisection, and no plan of this kind serves more: the
+// search tries every layout of every pool, with no order and no greedy step.
+//
+// What the plans leave out: a pool that mixes two layouts, a class served both ways at once, and a
+// rack shared by two pools. Each could save at most part of a rack per pool.
+
+import core::convert;
+import core::num;
+import fleet_graph::cost;
+import fleet_graph::fleet;
+import fleet_graph::hw;
+import fleet_graph::model;
+import fleet_graph::plan;
+import fleet_graph::report;
+import std::vec;
+
+// A campus: `racks` domains of one class, and what the wiring gives a replica of `ks[i]` racks.
+struct Campus {
+  sku : Sku,
+  gpd : i32,
+  racks : i32,
+  ks : Vec<i32>,
+  cross : Vec<f64>,
+  lat : Vec<f64>,
+  xlat : f64,          // latency from a prefill rack to a decode rack on another leaf
+}
+
+// A class of sessions.
+struct Mix {
+  svc : Service,
+  share : f64,         // share of the sessions
+  calls : f64,         // model calls a session makes
+}
+
+impl Copy for Mix {}
+
+// A layout priced for one role (0 co-located, 1 prefill, 2 decode).
+struct Choice {
+  cand : Candidate,
+  per_rack : i32,      // replicas a rack holds (1 for a whole rack or more)
+  racks_per : i32,     // racks a replica takes (1 for a slice or a rack)
+  peer_kb : f64,       // prefill: the cache format of the decode pool it hands to
+  peer_xs : i32,       // prefill: the GPUs of a decode replica
+}
+
+impl Copy for Choice {}
+
+// Which layouts a search may use: 0 (or -1 for dp) means any.
+struct Limits {
+  size : i32,          // GPUs of a replica
+  dp : i32,
+  tp : i32,
+}
+
+impl Copy for Limits {}
+
+// How one class is served in a plan.
+struct Way {
+  mode : i32,          // 0 co-located, 1 disaggregated, -1 not served
+  main : Choice,       // the co-located or the decode pool
+  pre : Choice,        // the prefill pool
+  main_racks : i32,
+  pre_racks : i32,
+  need : f64,          // calls a second
+}
+
+impl Copy for Way {}
+
+struct CampusPlan {
+  rate : f64,          // sessions a second
+  ways : Vec<Way>,
+  racks : i32,         // racks in use
+}
+
+fn fl(x : i32) -> f64 {
+  return f64::from(x);
+}
+
+pub fn any_layout() -> Limits {
+  return Limits { size: 0, dp: 0 - 1, tp: 0 };
+}
+
+pub fn make_mix(s : Service, share : f64, calls : f64) -> Mix {
+  return Mix { svc: s, share: share, calls: calls };
+}
+
+// The campus of `racks` racks wired as `f`, a smaller fleet of racks of the same class: a replica
+// of k racks gets the bandwidth and latency of the closest k racks of `f`, and a cache handoff the
+// latency between two racks on different leaves.
+pub fn campus_of(f : &Fleet, racks : i32) -> Campus {
+  let n = count(f);
+  let mut free = Vec<i32>::with_capacity(n);
+  for i in 0..n {
+    free.push(1);
+  }
+  let mut c = Campus { sku: domain(f, 0).sku, gpd: domain(f, 0).gpus, racks: racks, ks: Vec<i32>::with_capacity(4), cross: Vec<f64>::with_capacity(4), lat: Vec<f64>::with_capacity(4), xlat: latency_between(f, 0, n - 1) };
+  let mut k = 2;
+  while k <= n && k <= 4 {
+    let group = pick_group(f, 0, k, &free);
+    if group.len() == k {
+      c.ks.push(k);
+      c.cross.push(group_bandwidth(f, &group));
+      c.lat.push(group_latency(f, &group));
+    }
+    k = k * 2;
+  }
+  return c;
+}
+
+fn no_choice(dep : Deploy) -> Choice {
+  return Choice { cand: Candidate { ok: 0, dep: dep, batch: 0, step: 0.0f64, ttft: 0.0f64, rate: 0.0f64, cost_hr: 0.0f64, per_req: 0.0f64, xfer: 0.0f64, xnic: 0.0f64, xs: 0, xlat: 0.0f64 }, per_rack: 0, racks_per: 0, peer_kb: 0.0f64, peer_xs: 0 };
+}
+
+// Racks a pool of this choice needs for `need` calls a second; `big` if it cannot serve any.
+pub fn racks_for(c : Choice, need : f64, big : i32) -> i32 {
+  if need <= 0.0f64 {
+    return 0;
+  }
+  if c.cand.ok == 0 || c.cand.rate <= 0.0f64 {
+    return big;
+  }
+  let reps = need / c.cand.rate;
+  if reps > fl(big) * fl(c.per_rack) {
+    return big;
+  }
+  let replicas = (reps - 0.000000001f64).ceil() as i32;
+  let mut r = replicas;
+  if r < 1 {
+    r = 1;
+  }
+  if c.racks_per > 1 {
+    return r * c.racks_per;
+  }
+  return (r + c.per_rack - 1) / c.per_rack;
+}
+
+// The replica sizes a search tries: slices of a rack, the rack, and groups of racks.
+fn sizes(c : &Campus) -> Vec<i32> {
+  let mut v = Vec<i32>::with_capacity(12);
+  let slices = [8, 12, 16, 18, 24, 32, 36];
+  for i in 0..7 {
+    if slices[i] < c.gpd {
+      v.push(slices[i]);
+    }
+  }
+  v.push(c.gpd);
+  for i in 0..c.ks.len() {
+    v.push(c.ks.get(i) * c.gpd);
+  }
+  return v;
+}
+
+// The deployment of a replica of `size` GPUs on the campus, and how it sits on racks.
+fn place(c : &Campus, size : i32, dp : i32, tp : i32, wb : f64, kb : f64) -> Choice {
+  let mut dep = Deploy { sku: c.sku, domains: 1, gpd: size, dp: dp, tp: tp, cp: 1, wb: wb, kb: kb, cross: 0.0f64, lat: 0.0f64 };
+  let mut ch = no_choice(dep);
+  ch.per_rack = 1;
+  ch.racks_per = 1;
+  if size < c.gpd {
+    ch.per_rack = c.gpd / size;
+  }
+  if size > c.gpd {
+    let k = size / c.gpd;
+    for i in 0..c.ks.len() {
+      if c.ks.get(i) == k {
+        dep = Deploy { sku: c.sku, domains: k, gpd: c.gpd, dp: dp, tp: tp, cp: 1, wb: wb, kb: kb, cross: c.cross.get(i), lat: c.lat.get(i) };
+      }
+    }
+    ch.racks_per = k;
+  }
+  ch.cand.dep = dep;
+  return ch;
+}
+
+// Every layout of a role the limits allow, priced for the service. A prefill layout is priced
+// once for each decode replica size and cache format it may hand to.
+pub fn choices(c : &Campus, s : Service, role : i32, lim : Limits) -> Vec<Choice> {
+  let mut out = Vec<Choice>::with_capacity(64);
+  let sz = sizes(c);
+  for i in 0..sz.len() {
+    let size = sz.get(i);
+    if lim.size == 0 || lim.size == size {
+      let mut dp = 1;
+      while dp >= 0 {
+        let mut tp = 1;
+        while tp <= size {
+          let tp_ok = (dp == 1 && size % tp == 0) || (dp == 0 && tp == 1);
+          if tp_ok && (lim.dp < 0 || lim.dp == dp) && (lim.tp == 0 || lim.tp == tp || dp == 0 && lim.tp == size) {
+            let mut wb = 2.0f64;
+            while wb >= 0.9f64 {
+              if wb >= s.min_wb {
+                let mut kb = 2.0f64;
+                while kb >= 0.9f64 {
+                  if kb > 1.5f64 || s.kv_fp8 == 1 {
+                    let base = place(c, size, dp, tp, wb, kb);
+                    if role == 0 {
+                      let mut ch = base;
+                      ch.cand = evaluate(s, base.cand.dep);
+                      if ch.cand.ok == 1 {
+                        out.push(ch);
+                      }
+                    }
+                    if role == 2 {
+                      let mut ch = base;
+                      ch.cand = evaluate_decode(s, base.cand.dep);
+                      if ch.cand.ok == 1 {
+                        out.push(ch);
+                      }
+                    }
+                    if role == 1 {
+                      for j in 0..sz.len() {
+                        let mut ch = base;
+                        ch.cand = evaluate_prefill(s, base.cand.dep, c.sku.nic, sz.get(j), c.xlat);
+                        ch.peer_kb = kb;
+                        ch.peer_xs = sz.get(j);
+                        if ch.cand.ok == 1 {
+                          out.push(ch);
+                        }
+                      }
+                    }
+                  }
+                  kb = kb / 2.0f64;
+                }
+              }
+              wb = wb / 2.0f64;
+            }
+          }
+          tp = tp * 2;
+        }
+        dp = dp - 1;
+      }
+    }
+  }
+  return out;
+}
+
+// The tables of one class: its layouts for each role.
+struct Tables {
+  co : Vec<Choice>,
+  pre : Vec<Choice>,
+  dec : Vec<Choice>,
+}
+
+pub fn tables(c : &Campus, s : Service, lim_pre : Limits, lim_dec : Limits) -> Tables {
+  let mut t = Tables { co: Vec<Choice>::with_capacity(1), pre: Vec<Choice>::with_capacity(1), dec: Vec<Choice>::with_capacity(1) };
+  if s.mode != 1 {
+    t.co = choices(c, s, 0, lim_dec);
+  }
+  if s.mode != 0 {
+    t.pre = choices(c, s, 1, lim_pre);
+    t.dec = choices(c, s, 2, lim_dec);
+  }
+  return t;
+}
+
+fn no_way(dep : Deploy, need : f64) -> Way {
+  return Way { mode: 0 - 1, main: no_choice(dep), pre: no_choice(dep), main_racks: 0, pre_racks: 0, need: need };
+}
+
+// The way to serve `need` calls a second on the fewest racks; ties go to the first found
+// (co-located first, then the layouts in the order `choices` lists them).
+pub fn fewest(t : &Tables, need : f64, big : i32, dep : Deploy) -> Way {
+  let mut best = no_way(dep, need);
+  let mut best_n = big;
+  for i in 0..t.co.len() {
+    let n = racks_for(t.co.get(i), need, big);
+    if n < best_n {
+      best_n = n;
+      best = Way { mode: 0, main: t.co.get(i), pre: no_choice(dep), main_racks: n, pre_racks: 0, need: need };
+    }
+  }
+  for i in 0..t.dec.len() {
+    let d = t.dec.get(i);
+    let nd = racks_for(d, need, big);
+    if nd < best_n {
+      for j in 0..t.pre.len() {
+        let p = t.pre.get(j);
+        if p.peer_kb == d.cand.dep.kb && p.peer_xs == gpus(d.cand.dep) && p.cand.dep.kb == d.cand.dep.kb {
+          let np = racks_for(p, need, big);
+          if nd + np < best_n {
+            best_n = nd + np;
+            best = Way { mode: 1, main: d, pre: p, main_racks: nd, pre_racks: np, need: need };
+          }
+        }
+      }
+    }
+  }
+  return best;
+}
+
+fn racks_of(w : Way) -> i32 {
+  return w.main_racks + w.pre_racks;
+}
+
+// The plan for `rate` sessions a second: each class on its fewest racks.
+pub fn plan_at(c : &Campus, mix : &Vec<Mix>, tabs : &Vec<Tables>, rate : f64) -> CampusPlan {
+  let big = c.racks + 1;
+  let dep = Deploy { sku: c.sku, domains: 1, gpd: c.gpd, dp: 1, tp: 1, cp: 1, wb: 2.0f64, kb: 2.0f64, cross: 0.0f64, lat: 0.0f64 };
+  let mut p = CampusPlan { rate: rate, ways: Vec<Way>::with_capacity(mix.len()), racks: 0 };
+  for k in 0..mix.len() {
+    let m = mix.get(k);
+    let w = fewest(tabs.get_ref(k), m.share * m.calls * rate, big, dep);
+    if w.mode < 0 && w.need > 0.0f64 {
+      p.racks = big;
+    } else {
+      p.racks = p.racks + racks_of(w);
+    }
+    p.ways.push(w);
+  }
+  if p.racks > big {
+    p.racks = big;
+  }
+  return p;
+}
+
+pub fn fits_campus(c : &Campus, mix : &Vec<Mix>, tabs : &Vec<Tables>, rate : f64) -> bool {
+  return plan_at(c, mix, tabs, rate).racks <= c.racks;
+}
+
+pub fn all_tables(c : &Campus, mix : &Vec<Mix>, lim_pre : Limits, lim_dec : Limits) -> Vec<Tables> {
+  let mut tabs = Vec<Tables>::with_capacity(mix.len());
+  for k in 0..mix.len() {
+    tabs.push(tables(c, mix.get(k).svc, lim_pre, lim_dec));
+  }
+  return tabs;
+}
+
+// The largest session rate the campus serves with these tables, and its plan: 60 halvings of a
+// range that doubled until the rate did not fit.
+pub fn best_rate(c : &Campus, mix : &Vec<Mix>, tabs : &Vec<Tables>) -> CampusPlan {
+  let mut lo = 0.0f64;
+  let mut hi = 1.0f64;
+  while fits_campus(c, mix, tabs, hi) && hi < 1000000000000.0f64 {
+    lo = hi;
+    hi = hi * 2.0f64;
+  }
+  for _i in 0..60 {
+    let mid = (lo + hi) / 2.0f64;
+    if fits_campus(c, mix, tabs, mid) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return plan_at(c, mix, tabs, lo);
+}
+
+// The same over every layout the limits allow.
+pub fn best_campus(c : &Campus, mix : &Vec<Mix>, lim_pre : Limits, lim_dec : Limits) -> CampusPlan {
+  let tabs = all_tables(c, mix, lim_pre, lim_dec);
+  return best_rate(c, mix, &tabs);
+}
+
+// How a replica splits attention: tensor parallel over all of it, or data parallel in groups.
+fn print_split(d : Deploy) -> void {
+  let g = gpus(d);
+  if d.dp == 0 {
+    print!("TP ");
+    print!(g);
+  } else {
+    if d.tp > 1 {
+      print!("TP ");
+      print!(d.tp);
+      print!(" x ");
+    }
+    print!("DP ");
+    print!(g / d.tp);
+  }
+  return;
+}
+
+fn print_pool(m : Model, role : i32, ch : Choice, racks : i32, prompt : i32, ctx : i32) -> void {
+  let c = ch.cand;
+  let d = c.dep;
+  if role == 1 {
+    print!("    prefill ");
+  } else {
+    if role == 2 {
+      print!("    decode  ");
+    } else {
+      print!("    both    ");
+    }
+  }
+  print!(gpus(d));
+  print!(" GPUs (");
+  print_split(d);
+  print!(", EP ");
+  print!(gpus(d));
+  print!("), cache ");
+  print!(d.kb);
+  print!("B, ");
+  if role != 1 {
+    print!("batch ");
+    print!(c.batch);
+    print!(", ");
+    print_f(c.step * 1000.0f64, 1);
+    print!(" ms a token, ");
+  }
+  if role != 2 {
+    print!("first token ");
+    print_f(c.ttft, 2);
+    print!(" s, ");
+  }
+  let mut b = c.batch;
+  let mut s = ctx;
+  if role == 1 {
+    b = 1;
+    s = prompt;
+  }
+  print!("HBM ");
+  print_f(100.0f64 * (weight_bytes(m, d) + kv_bytes(m, d, b, s)) / d.sku.hbm, 0);
+  print!("%, ");
+  print_f(c.rate, 2);
+  print!(" calls/s a replica; ");
+  print!(racks);
+  print!(" racks\n");
+  return;
+}
+
+// The plan in words, then one line for each pool for check_campus.py:
+//   pool: class role gpus domains dp tp wb kb batch step ttft rate per_rack racks_per racks need
+pub fn print_campus(c : &Campus, mix : &Vec<Mix>, names : &Vec<*const i8>, p : &CampusPlan) -> void {
+  print!("sessions a second: ");
+  print_f(p.rate, 2);
+  print!(" (");
+  print!(p.racks);
+  print!(" of ");
+  print!(c.racks);
+  print!(" racks)\n");
+  for k in 0..p.ways.len() {
+    let w = p.ways.get(k);
+    let s = mix.get(k).svc;
+    print!("  ");
+    print!(names.get(k));
+    print!(": ");
+    print_f(w.need, 2);
+    print!(" calls a second of ");
+    print!(s.prompt);
+    print!(" + ");
+    print!(s.out);
+    print!(" tokens, ");
+    if w.mode == 0 {
+      print!("co-located\n");
+      print_pool(s.model, 0, w.main, w.main_racks, s.prompt, s.prompt + s.out);
+    }
+    if w.mode == 1 {
+      print!("disaggregated\n");
+      print_pool(s.model, 2, w.main, w.main_racks, s.prompt, s.prompt + s.out);
+      print_pool(s.model, 1, w.pre, w.pre_racks, s.prompt, s.prompt + s.out);
+    }
+    if w.mode < 0 {
+      print!("not served\n");
+    }
+  }
+  for k in 0..p.ways.len() {
+    let w = p.ways.get(k);
+    if w.mode == 0 {
+      print_pool_line(k, 0, w.main, w.main_racks, w.need);
+    }
+    if w.mode == 1 {
+      print_pool_line(k, 2, w.main, w.main_racks, w.need);
+      print_pool_line(k, 1, w.pre, w.pre_racks, w.need);
+    }
+  }
+  return;
+}
+
+fn print_pool_line(k : i32, role : i32, ch : Choice, racks : i32, need : f64) -> void {
+  let c = ch.cand;
+  let d = c.dep;
+  print!("pool: ");
+  print!(k);
+  print!(" ");
+  print!(role);
+  print!(" ");
+  print!(gpus(d));
+  print!(" ");
+  print!(d.domains);
+  print!(" ");
+  print!(d.dp);
+  print!(" ");
+  print!(d.tp);
+  print!(" ");
+  print!(d.wb);
+  print!(" ");
+  print!(d.kb);
+  print!(" ");
+  print!(c.batch);
+  print!(" ");
+  print!(c.step);
+  print!(" ");
+  print!(c.ttft);
+  print!(" ");
+  print!(c.rate);
+  print!(" ");
+  print!(ch.per_rack);
+  print!(" ");
+  print!(ch.racks_per);
+  print!(" ");
+  print!(racks);
+  print!(" ");
+  print!(need);
+  print!("\n");
+  return;
+}
+
+// The largest session rate when the campus is split in advance into `pre_cap` prefill racks and
+// `dec_cap` decode racks, every class served on separate pools. For a rate, each class has one
+// option for each cache format and decode replica size: its fewest prefill racks and its fewest
+// decode racks. A table over the prefill racks used so far keeps the fewest decode racks for each,
+// class by class, so the search tries every combination of the options.
+pub fn best_split(c : &Campus, mix : &Vec<Mix>, tabs : &Vec<Tables>, pre_cap : i32, dec_cap : i32) -> CampusPlan {
+  let mut lo = 0.0f64;
+  let mut hi = 1.0f64;
+  while split_plan(c, mix, tabs, hi, pre_cap, dec_cap).racks <= c.racks && hi < 1000000000000.0f64 {
+    lo = hi;
+    hi = hi * 2.0f64;
+  }
+  for _i in 0..60 {
+    let mid = (lo + hi) / 2.0f64;
+    if split_plan(c, mix, tabs, mid, pre_cap, dec_cap).racks <= c.racks {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return split_plan(c, mix, tabs, lo, pre_cap, dec_cap);
+}
+
+// One class's options at a rate: the best decode and prefill pools for each pairing of a cache
+// format and a decode replica size.
+fn split_options(t : &Tables, need : f64, big : i32, dep : Deploy) -> Vec<Way> {
+  let mut out = Vec<Way>::with_capacity(8);
+  for i in 0..t.dec.len() {
+    let d = t.dec.get(i);
+    let nd = racks_for(d, need, big);
+    // The first decode choice of its pairing stands for the pairing.
+    let mut first = true;
+    for j in 0..i {
+      let e = t.dec.get(j);
+      if e.cand.dep.kb == d.cand.dep.kb && gpus(e.cand.dep) == gpus(d.cand.dep) {
+        first = false;
+      }
+    }
+    if first {
+      let mut best = Way { mode: 1, main: d, pre: no_choice(dep), main_racks: nd, pre_racks: big, need: need };
+      for j in 0..t.dec.len() {
+        let e = t.dec.get(j);
+        if e.cand.dep.kb == d.cand.dep.kb && gpus(e.cand.dep) == gpus(d.cand.dep) {
+          let ne = racks_for(e, need, big);
+          if ne < best.main_racks {
+            best.main = e;
+            best.main_racks = ne;
+          }
+        }
+      }
+      for j in 0..t.pre.len() {
+        let p = t.pre.get(j);
+        if p.peer_kb == d.cand.dep.kb && p.peer_xs == gpus(d.cand.dep) && p.cand.dep.kb == d.cand.dep.kb {
+          let np = racks_for(p, need, big);
+          if np < best.pre_racks {
+            best.pre = p;
+            best.pre_racks = np;
+          }
+        }
+      }
+      if best.main_racks < big && best.pre_racks < big {
+        out.push(best);
+      }
+    }
+  }
+  return out;
+}
+
+// The plan at a rate within the split; its `racks` is more than the campus when none fits.
+fn split_plan(c : &Campus, mix : &Vec<Mix>, tabs : &Vec<Tables>, rate : f64, pre_cap : i32, dec_cap : i32) -> CampusPlan {
+  let big = c.racks + 1;
+  let dep = Deploy { sku: c.sku, domains: 1, gpd: c.gpd, dp: 1, tp: 1, cp: 1, wb: 2.0f64, kb: 2.0f64, cross: 0.0f64, lat: 0.0f64 };
+  let n = mix.len();
+  // fewest[p]: the fewest decode racks of the classes so far with p prefill racks; pick[k * w + p]:
+  // the option class k took to get there.
+  let w = pre_cap + 1;
+  let mut fewest = Vec<i32>::with_capacity(w);
+  for p in 0..w {
+    if p == 0 {
+      fewest.push(0);
+    } else {
+      fewest.push(big);
+    }
+  }
+  let mut pick = Vec<i32>::with_capacity(n * w);
+  let mut opts = Vec<Vec<Way>>::with_capacity(n);
+  for k in 0..n {
+    let m = mix.get(k);
+    let o = split_options(tabs.get_ref(k), m.share * m.calls * rate, big, dep);
+    let mut next = Vec<i32>::with_capacity(w);
+    for p in 0..w {
+      next.push(big);
+      pick.push(0 - 1);
+    }
+    for p in 0..w {
+      if fewest.get(p) < big {
+        for i in 0..o.len() {
+          let q = p + o.get(i).pre_racks;
+          let d = fewest.get(p) + o.get(i).main_racks;
+          if q < w && d < next.get(q) {
+            next.set(q, d);
+            pick.set(k * w + q, i * w + p);
+          }
+        }
+      }
+    }
+    fewest = next;
+    opts.push(o);
+  }
+  let mut at = 0 - 1;
+  for p in 0..w {
+    if fewest.get(p) <= dec_cap && (at < 0 || fewest.get(p) < fewest.get(at)) {
+      at = p;
+    }
+  }
+  let mut plan = CampusPlan { rate: rate, ways: Vec<Way>::with_capacity(n), racks: big };
+  if at < 0 {
+    return plan;
+  }
+  // Walk back through the picks, then put the classes in order.
+  let mut back = Vec<Way>::with_capacity(n);
+  let mut p = at;
+  let mut k = n - 1;
+  while k >= 0 {
+    let code = pick.get(k * w + p);
+    back.push(opts.get_ref(k).get(code / w));
+    p = code % w;
+    k = k - 1;
+  }
+  let mut used = 0;
+  for i in 0..n {
+    let way = back.get(n - 1 - i);
+    used = used + way.main_racks + way.pre_racks;
+    plan.ways.push(way);
+  }
+  plan.racks = used;
+  return plan;
+}

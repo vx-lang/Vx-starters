@@ -19,11 +19,11 @@
 
 import core::convert;
 import core::num;
-import cost;
-import fleet;
-import hw;
-import model;
-import plan;
+import fleet_graph::cost;
+import fleet_graph::fleet;
+import fleet_graph::hw;
+import fleet_graph::model;
+import fleet_graph::plan;
 import std::vec;
 
 fn print_hw(s : Sku, gpus : i32) -> void {
@@ -171,7 +171,7 @@ fn main() -> i32 {
                       let wb = if wi == 0 { 2.0f64 } else { 1.0f64 };
                       let kb = if ki == 0 { 2.0f64 } else { 1.0f64 };
                       let s = if ci == 0 { 8192 } else { 262144 };
-                      let dep = Deploy { sku: sku, domains: domains, gpd: gpd, dp: dp, cp: cp, wb: wb, kb: kb, cross: 0.0f64, lat: 0.0f64 };
+                      let dep = Deploy { sku: sku, domains: domains, gpd: gpd, dp: dp, tp: 1, cp: cp, wb: wb, kb: kb, cross: 0.0f64, lat: 0.0f64 };
                       let b = largest_fit(m, dep, s);
                       if b == 0 {
                         tag += 1;

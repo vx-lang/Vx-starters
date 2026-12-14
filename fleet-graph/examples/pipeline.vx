@@ -13,11 +13,11 @@
 
 import core::convert;
 import core::num;
-import cost;
-import hw;
-import model;
-import pipeline;
-import report;
+import fleet_graph::cost;
+import fleet_graph::hw;
+import fleet_graph::model;
+import fleet_graph::pipeline;
+import fleet_graph::report;
 
 fn node(sku : Sku, nodes : i32) -> Deploy {
   let mut cross = 0.0f64;
@@ -26,7 +26,7 @@ fn node(sku : Sku, nodes : i32) -> Deploy {
     cross = sku.nic;
     lat = 0.000006f64;
   }
-  return Deploy { sku: sku, domains: nodes, gpd: 8, dp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: cross, lat: lat };
+  return Deploy { sku: sku, domains: nodes, gpd: 8, dp: 1, tp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: cross, lat: lat };
 }
 
 fn with_nic(s : Sku, nic : f64) -> Sku {
@@ -38,7 +38,7 @@ fn run(sku : Sku, nodes : i32, ctx : i32, slo : f64) -> void {
   let ep = node(sku, nodes);
   let stage = node(sku, 1);
   // The cross link of a stage's send is the node's NIC.
-  let link = Deploy { sku: sku, domains: 1, gpd: 8, dp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: sku.nic, lat: 0.000006f64 };
+  let link = Deploy { sku: sku, domains: 1, gpd: 8, dp: 1, tp: 1, cp: 1, wb: 1.0f64, kb: 1.0f64, cross: sku.nic, lat: 0.000006f64 };
   let mut ep_b = 0;
   let mut ep_tps = 0.0f64;
   let mut ep_t = 0.0f64;

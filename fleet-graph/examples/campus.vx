@@ -1,0 +1,75 @@
+// fleet-graph, examples/campus: the campus of the AI Tycoon screenshots
+// (https://x.com/_stevemolloy_/status/2132334957569950196): 2,304 racks of 72 GPUs serving
+// Kimi K3.1 Pro to a mix of interactive chat and coding sessions. The game ran it at 500 sessions
+// a second, and the backlog grew. What is the most it can serve, and with which layout?
+//
+// The racks are taken to be B200 NVL72; the game says only "XPU". The traffic is read off the
+// screenshots, and the call shapes are estimates:
+//
+//   * chat: a captured session made 3 calls of about 1,300 prompt tokens and 572 output tokens
+//     (hidden ones included). Its targets: half of the first visible answers within 2 s, read as a
+//     first token within 0.9 s and 30 ms a token, so that about 36 hidden tokens fit in the rest.
+//     30% of each prompt is a prefix hit, the game's prefix-cache hit rate.
+//   * coding: best effort, with no target. The game's telemetry gives about 718,000 input tokens
+//     and 88,000 output tokens a coding session, and 63.5% of the input reused. That is taken as
+//     22 calls of 32,768 + 4,000 tokens. A floor of 10 tokens a second and a first token in 30 s
+//     keeps the batch from growing without limit.
+//
+// The search is campus.vx: every layout of every pool, and the largest rate that fits.
+
+import core::convert;
+import core::num;
+import fleet_graph::campus;
+import fleet_graph::fleet;
+import fleet_graph::hw;
+import fleet_graph::model;
+import fleet_graph::plan;
+import std::vec;
+
+// Eight racks on two leaves stand for the campus's wiring: a replica of 2 or 4 racks sits on one
+// leaf, and a cache handoff crosses the spine.
+fn wiring() -> Fleet {
+  let mut f = new_fleet();
+  for i in 0..8 {
+    add_domain(&mut f, nvl72(b200()), i / 4);
+  }
+  wire(&mut f, 1.0f64);
+  return f;
+}
+
+fn main() -> i32 {
+  let f = wiring();
+  let c = campus_of(&f, 2304);
+  let k = kimi_k3_1_pro();
+  let chat = with_mode(with_name(with_hit(make_service(k, 1.0f64, 1300, 572, 0.03f64, 0.9f64, 2.0f64, 1, 4096), 0.3f64), "chat"), 2);
+  let coding = with_mode(with_name(with_hit(make_service(k, 1.0f64, 32768, 4000, 0.1f64, 30.0f64, 2.0f64, 1, 4096), 0.635f64), "coding"), 2);
+  let mut mix = Vec<Mix>::with_capacity(2);
+  mix.push(make_mix(chat, 0.5f64, 3.0f64));
+  mix.push(make_mix(coding, 0.5f64, 22.0f64));
+  let mut names = Vec<*const i8>::with_capacity(2);
+  names.push("chat");
+  names.push("coding");
+
+  print!("best: any layout\n");
+  let best = best_campus(&c, &mix, any_layout(), any_layout());
+  print_campus(&c, &mix, &names, &best);
+
+  // The game's layout: replicas of 32 GPUs, two to a rack, attention TP 8 x DP 4.
+  print!("game: replicas of 32 GPUs, TP 8 x DP 4\n");
+  let shape = Limits { size: 32, dp: 1, tp: 8 };
+  let game = best_campus(&c, &mix, shape, shape);
+  print_campus(&c, &mix, &names, &game);
+
+  // The game's layout and its split: 460 prefill racks and 1,844 decode racks.
+  print!("game split: replicas of 32 GPUs, TP 8 x DP 4, 460 prefill and 1844 decode racks\n");
+  let tabs = all_tables(&c, &mix, shape, shape);
+  let split = best_split(&c, &mix, &tabs, 460, 1844);
+  print_campus(&c, &mix, &names, &split);
+
+  // The best layout on the game's split.
+  print!("best on the game split: any layout, 460 prefill and 1844 decode racks\n");
+  let any = all_tables(&c, &mix, any_layout(), any_layout());
+  let best_on_split = best_split(&c, &mix, &any, 460, 1844);
+  print_campus(&c, &mix, &names, &best_on_split);
+  return 0;
+}

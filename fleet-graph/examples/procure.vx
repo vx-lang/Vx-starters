@@ -10,11 +10,11 @@
 
 import core::convert;
 import core::num;
-import fleet;
-import hw;
-import model;
-import plan;
-import report;
+import fleet_graph::fleet;
+import fleet_graph::hw;
+import fleet_graph::model;
+import fleet_graph::plan;
+import fleet_graph::report;
 import std::vec;
 
 fn build(racks : i32, h200s : i32, h100s : i32, a100s : i32) -> Fleet {

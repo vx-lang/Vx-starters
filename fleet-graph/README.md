@@ -3,7 +3,9 @@
 A data center as a graph, a roofline cost model for serving mixture-of-experts models on it, and a
 scheduler that places services on it. The question it answers: *a fleet of A100, H200 and B200
 nodes and NVL72 racks must serve DeepSeek-V3 and GLM-4.5 at different batch sizes and contexts
-from 8k to 1M tokens; which model goes where, how is it split, and what is left over?*
+from 8k to 1M tokens; which model goes where, how is it split, and what is left over?* On a
+campus of identical racks it answers a second question exactly: *what is the most traffic the
+campus serves, and with which layout?* (see [A campus of identical racks](#a-campus-of-identical-racks)).
 
 ```console
 $ ./build.sh
@@ -26,13 +28,14 @@ Plain host code: no GPU and no CUDA. Every figure is an estimate (see *What it i
 | `hw.vx` | `Sku` (A100-40, A100-80, H100, H200, B200: HBM size and bandwidth, bf16 and fp8 FLOP/s, NVLink and NIC rate per GPU, a relative cost) and `Domain` (a node or rack on one NVLink fabric: `hgx8(sku)`, `nvl72(sku)`) |
 | `graph.vx` | An undirected graph with a bandwidth and a latency on each edge; `widest` (the largest bottleneck over all paths) and `fastest` (least total latency), both Floyd-Warshall |
 | `fleet.vx` | A fleet: a vertex for each domain, one leaf switch for each group of domains, one spine, with the leaf-to-spine links cut by an oversubscription factor. `group_bandwidth` and `group_latency` of a set of domains read off the graph, with a leaf link shared by the members under it; `pick_group` chooses domains of one class that are as close as the graph allows |
-| `model.vx` | `Model`: layers, dense layers, hidden size, MLA or GQA attention, experts. Parameter counts, KV size of a token, and the attention FLOPs of a query-key pair all follow from those fields. `deepseek_v3()` and `glm_4_5()` |
-| `cost.vx` | `Deploy`: a group of whole domains, attention data or tensor parallel, a context-parallel degree, number formats. `fits`, `decode_step` and `prefill_time` |
+| `model.vx` | `Model`: layers, dense layers, hidden size, MLA or GQA attention, experts, and for a hybrid model its KDA layers, sparse (DSA) attention, latent experts and checkpoint format. Parameter counts, KV size of a token, the KDA state of a sequence, and the attention FLOPs of a query-key pair all follow from those fields. `deepseek_v3()`, `glm_4_5()` and `kimi_k3_1_pro()` |
+| `cost.vx` | `Deploy`: a group of whole domains or a slice of one, attention tensor parallel or data parallel in groups of `tp` GPUs, a context-parallel degree, number formats. `fits`, `decode_step` and `prefill_time` |
 | `pipeline.vx`, `examples/pipeline.vx` | Decode with pipeline parallelism, as an experiment next to `cost.vx` (below): stages of one node each, microbatches, the send between stages; the table of tokens a second against experts spread across the network |
 | `measure/` | `measure.py` times the primitives `cost.vx` prices (HBM copy, matmul, all-to-all, point to point) on real GPUs; `calibrate.py` turns its lines into the factors to change. Not yet run on a GPU |
 | `network.vx` | The traffic a plan puts on the links between the leaf switches and the spine, which all services share: the all-to-all, the cache gather and the cache handoff, against each leaf link's capacity |
 | `report.vx`, `examples/datacenter.vx`, `examples/procure.vx` | A plan as text (services, placements, fleet use) and what losing a domain or a leaf switch does to it, and the headroom; a whole datacenter in one program, and the cheapest fleet that carries a load (below) |
 | `emit.vx`, `admit.py` | The bridge to the compiler (below): what the planner believes, printed as lines, and a Vx program for each, compiled against the machine files of the toolchain |
+| `campus.vx`, `examples/campus.vx` | The most traffic a campus of identical racks serves, by an exact search over the layout of every pool (below); the campus of the AI Tycoon screenshots |
 | `plan.vx` | `Service` (model, request rate, prompt, output, targets for time per token and time to first token, and whether it is served co-located or on separate prefill and decode pools); `evaluate`, `evaluate_prefill`, `evaluate_decode`, `best_role`, `schedule` |
 
 ## The cost model
@@ -58,6 +61,28 @@ communication, plus 30 microseconds a layer:
 A prefill of n tokens is taken to be sequence parallel over the group: the FLOPs of the layers and
 the causal attention over `g` GPUs, the weights read once, the all-to-alls, and a gather of each
 layer's cache.
+
+### Kimi K3.1 Pro
+
+`kimi_k3_1_pro()` is read from the model's `config.json` and the tensor shapes of its checkpoint:
+2.78T weights and 104.35B active a token (the model card says 2.8T and 104B). It differs from
+DeepSeek-V3 in four ways, and each one changes a price:
+
+* **KDA layers.** 69 of its 93 layers are linear attention. They keep no cache. Each keeps a state
+  of 96 heads of 128 x 128 numbers for each sequence, taken as f32: 465 MB a sequence for all of
+  them, whatever the context. A decode step reads the state and writes it back.
+* **Sparse attention.** The other 24 layers are MLA with DeepSeek sparse attention (DSA). An
+  indexer of 32 heads scores every position with a key of 128 numbers, and attention reads the
+  best 2,048. A decode step reads 2,048 positions of the cache and the index key of every
+  position. A prefill computes at most 2,048 pairs a token.
+* **Latent experts in MXFP4.** The 896 routed experts work in a width of 3,584, so the all-to-all
+  carries 3,584 numbers a token. In the checkpoint they take 17/32 of a byte a weight, and they
+  run at the fp8 rate (the model card says MXFP8 activations). The other 57B weights are bf16.
+* **Attention in groups.** Those 57B weights are 114 GB, too many to copy to every GPU. `Deploy.tp`
+  splits data parallel attention into groups of `tp` GPUs. Each group holds one copy, cut by heads,
+  and does an all-reduce inside the group in each layer. `tp = 1` is the layout above.
+
+Context parallelism is not modelled for the KDA layers, so the campus search keeps `cp = 1`.
 
 ## The scheduler
 
@@ -139,8 +164,8 @@ machines with one limit, and `check.py` against Python.
 `examples/datacenter.vx` is the whole of the library in 30 lines of Vx: the fleet (two NVL72 racks,
 twelve H200 nodes, twenty-four A100-80 nodes, seven leaf switches with the spine links cut to half),
 five services (the chat services with speculation and half of each prompt cached, the agents with
-speculation and 60% cached), `schedule`, and the report. `vxc -a run-jit examples/datacenter.vx`
-prints:
+speculation and 60% cached), `schedule`, and the report.
+`vxc -a run-jit --package fleet_graph=. examples/datacenter.vx` prints:
 
 ```
 services (requests a second; cost in units an hour)
@@ -232,6 +257,81 @@ prices in before reading it as advice.
 checks that no cheaper fleet of the table carries the load. The grid is coarse and the services are
 placed in one order; it is a way to see where the money goes, not an optimizer.
 
+## A campus of identical racks
+
+The scheduler above is a greedy over a mixed fleet. On a campus whose racks are all alike the
+question is smaller, and `campus.vx` answers it exactly within the cost model: what is the most
+traffic the campus serves, and with which layout?
+
+Traffic is a mix of sessions. A class of sessions has a share of the sessions, the model calls a
+session makes, and a `Service` that describes one call. A class is served co-located, or on a
+prefill pool and a decode pool. Each pool takes whole racks and uses one layout:
+
+* a replica of a slice of a rack (8 to 36 GPUs, `floor(72 / size)` of them to a rack), a whole
+  rack, or 2 or 4 racks, with the bandwidth and latency the fleet graph gives them;
+* attention tensor parallel, or data parallel in groups of `tp` GPUs;
+* the weight and cache formats the service accepts.
+
+A prefill layout is priced against the decode replica it hands its cache to.
+
+For every layout, the racks a pool needs grow with the rate. So the fewest racks a class needs, over
+its ways and layouts, grow with the rate, and so does their sum over the classes. `best_campus`
+finds the largest rate whose sum fits the campus, by bisection. No plan of this kind serves more:
+the search tries every layout of every pool, with no greedy step and no order. The test checks it
+against a brute force over every pair of ways on a campus of 12 racks.
+
+`best_split` answers the same question for a campus split in advance into prefill and decode racks.
+For each rate, a table over the prefill racks used so far keeps the fewest decode racks, class by
+class, so it tries every combination of the classes' options.
+
+The plans leave out three things: a pool that mixes two layouts, a class served both ways at once,
+and a rack shared by two pools. Each could save at most part of a rack in each pool.
+
+### The AI Tycoon campus
+
+`examples/campus.vx` is the campus of the
+[AI Tycoon screenshots](https://x.com/_stevemolloy_/status/2132334957569950196): 2,304 racks of 72
+GPUs that serve Kimi K3.1 Pro to half interactive chat and half coding sessions. The game ran it at
+500 sessions a second. The racks are taken to be B200 NVL72, since the game says only "XPU". The
+shapes of the calls are estimates from the screenshots, and the file says how they were read:
+
+| | chat | coding |
+| --- | --- | --- |
+| calls a session | 3 | 22 |
+| prompt + output tokens a call | 1,300 + 572 | 32,768 + 4,000 |
+| prompt in the prefix cache | 30% | 63.5% |
+| first token, time a token | 0.9 s, 30 ms | 30 s, 100 ms (a floor; best effort) |
+
+| plan | sessions a second | prefill racks | decode racks |
+| --- | ---: | ---: | ---: |
+| any layout, any split | 3,154 | 1,283 | 1,021 |
+| the game's replicas (32 GPUs, TP 8 x DP 4), any split | 1,870 | co-located on 2,304 | |
+| any layout, the game's split | 1,131 | 460 | 366 of 1,844 |
+| the game's replicas and split (460 and 1,844) | 883 | 460 | 629 of 1,844 |
+
+Read it as a design review:
+
+* **The coding calls decide the campus.** They need more prefill than decode: the best plan gives
+  them 1,258 prefill racks and 1,005 decode racks, and all the chat takes 41 racks. With a split of
+  1 to 4, the prefill racks are full while most decode racks have nothing to do.
+* **The best decode replica is a whole rack with attention in groups of 2** (TP 2 x DP 36). HBM
+  sets its batch of 4,032, not the time a token: with the attention weights cut in two, the rest of
+  HBM holds the cache and the KDA state.
+* **The best prefill replica is a quarter of a rack** (18 GPUs, TP 2 x DP 9). It holds a quarter of
+  the experts, and four of them do four prompts at once.
+* **The game's replica shape costs 40% of the rate**, and its split costs another half of what is
+  left.
+
+How far to trust it: the model was about 1.6 to 1.8 times too fast against DeepSeek's published
+figures (below), and the traffic is an estimate. The model also holds no memory for the prefixes it
+reuses or for the conversations that wait for a user, and the game keeps them: its telemetry shows
+2.3 million GiB of them in HBM. So the rates are optimistic. The comparison between the plans
+depends less on this than the rates do.
+
+The build checks that the plans add up (`check_campus.py`): the calls of each class follow from
+the rate, each pool serves its calls on the fewest whole racks its layout allows, the racks fit
+the campus and the split, and the plans rank as they must.
+
 ## Does pipeline parallelism help decode?
 
 `pipeline.vx` prices the other way to use two or more nodes: `pp` stages, each a node with the experts
@@ -303,6 +403,17 @@ re-read of weights, so it favors the pipeline more).
     replicas; no flow for nodes on one leaf; what leaves the leaves enters them.
 11. **Python.** `check.py` prices the same layouts again from the architectures and the formulas,
    written out a second time, and every placement of the schedule too; they agree to 1e-9.
+12. **Kimi K3.1 Pro.** The totals against the published ones (2.8T and 104B), and against the
+   checkpoint by hand: 2,722,740,830,208 MXFP4 weights in the routed experts, a DSA layer of
+   239,632,384, a KDA layer of 443,580,416, the KDA state of a sequence. A step reads 2,048
+   positions of a long context and the index key of every one, and reads and writes the state. An
+   attention group of the whole replica holds what tensor parallel attention holds. The experts run
+   at the fp8 rate. A step grows with the batch and the context.
+13. **The campus.** Racks for a rate by hand. On 12 racks, a brute force over every pair of ways
+   serves no more than the search finds, and one pair serves as much. The rate found fits and a
+   millionth more does not. Every pool serves its calls, and the racks add up. One more rack never
+   serves less. A split in advance serves no more than the best plan, and the best plan's own split
+   serves its rate. Every campus pool is priced again in `check.py`.
 
 ## The compiler checks the planner
 
@@ -367,9 +478,14 @@ less sensitive to them than the throughput of either.
   (with a conversion), or a rebalance after the fact. The transfer is priced as the cache over the
   NICs of one replica; the spine, shared by all the services at once, is not.
 * **No queueing.** A service is a steady rate, with no bursts and no waiting.
+* **No memory for what waits.** A prefix hit makes a prompt cheaper, but the cache that holds the
+  prefix, and the cache and state of a conversation between its calls, take no HBM in the model.
+* **The campus search is exact only within the model**, and only over plans with one layout in
+  each pool. The traffic of the AI Tycoon campus is an estimate from screenshots.
 * **Missing:** pipeline parallelism in the planner (only the experiment above).
 
 ## Toolchain
 
-It needs Vx `main` newer than v0.0.3 (39a12e0a or later): `std::vec` and structs with `Copy`.
-No CUDA is needed. Run `./build.sh`; set `VX_HOME` for a toolchain other than `~/.vx/current`.
+It needs Vx v0.0.5 or later, and was tested with v0.0.7. No CUDA is needed. Run `./build.sh`; set
+`VX_HOME` for a toolchain other than `~/.vx/current`. The modules import each other as
+`fleet_graph::<name>`, so every `vxc` command takes `--package fleet_graph=.` from this directory.
