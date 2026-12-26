@@ -197,6 +197,9 @@ pub fn fits(m : Model, d : Deploy, b : i32, s : i32) -> bool {
 
 // Experts of one layer touched by b tokens under uniform routing.
 pub fn touched(m : Model, b : f64) -> f64 {
+  if m.experts == 0 {
+    return 0.0f64;
+  }
   let e = fl(m.experts);
   return e * (1.0f64 - (1.0f64 - fl(m.topk) / e).powf(b));
 }

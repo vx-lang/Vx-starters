@@ -137,6 +137,9 @@ KIMI = Model(kind="mla", layers=93, dense_layers=1, hidden=7168, vocab=163840, h
              kv_lora=512, nope=128, rope=64, v=128, dense_inter=33792, experts=896, topk=16, shared=2,
              moe_inter=3072, lin_layers=69, lin_heads=96, lin_dim=128, lin_conv=4, topk_pos=2048,
              idx_heads=32, idx_dim=128, gate=1, latent=3584, ewb=17 / 32, state_b=4.0)
+# Not a real model: a small one with no experts.
+DENSE = Model(kind="gqa", layers=32, dense_layers=32, hidden=4096, vocab=32000, heads=32, kv_heads=8, hd=128,
+              dense_inter=14336, experts=0, topk=0, shared=0, moe_inter=0)
 
 
 class Dep:
@@ -208,6 +211,8 @@ def kv_read(m, d, b, s):
 
 
 def touched(m, tokens):
+    if m.experts == 0:
+        return 0.0
     return m.experts * (1.0 - (1.0 - m.topk / m.experts) ** tokens)
 
 
@@ -304,6 +309,8 @@ two = Dep("H200", 2, 8, 1, 1, 1.0, 1.0, 50e9, 2e-6)
 want["cost_two_nodes"] = [weight_bytes(DS, two), decode_step(DS, two, 256, 8192), prefill_time(DS, two, 8192)]
 tg = Dep("H200", 1, 8, 0, 1, 2.0, 2.0, 0.0, 0.0)
 want["cost_tp_glm"] = [weight_bytes(GLM, tg), decode_step(GLM, tg, 32, 8192), prefill_time(GLM, tg, 8192)]
+d8 = Dep("H100", 1, 8, 0, 1, 2.0, 2.0, 0.0, 0.0)
+want["cost_dense"] = [weight_bytes(DENSE, d8), decode_step(DENSE, d8, 1, 1000), prefill_time(DENSE, d8, 1000)]
 cut = Dep("B200", 1, 72, 1, 8, 1.0, 1.0, 0.0, 0.0)
 want["cost_cp8"] = [kv_bytes(DS, cut, 18, 1000000), decode_step(DS, cut, 18, 200000), prefill_time(DS, cut, 200000)]
 

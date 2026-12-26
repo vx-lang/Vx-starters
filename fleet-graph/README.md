@@ -377,7 +377,7 @@ re-read of weights, so it favors the pipeline more).
    arithmetic, each equal to the hand sum; weights and cache per GPU for each parallel layout; what
    fits where (DeepSeek-V3 in bf16 does not fit 8 H200; in fp8 it does; a million tokens of bf16
    cache need the cache cut in two); a step never gets shorter with a bigger batch, a longer
-   context, a slower network or a slower SKU.
+   context, a slower network or a slower SKU; a dense model's step reads its weights and its cache.
 5. **Planner.** No candidate tried is cheaper than the chosen one; the chosen batch is the largest
    that is ok; in the schedule no domain is used twice, every placement meets its targets, a
    replica serves no more than its rate, served plus unmet is the demand, and the same inputs give

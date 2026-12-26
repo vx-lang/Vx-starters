@@ -412,11 +412,21 @@ fn test_cost() -> i32 {
   // Uniform routing: one token touches k experts; a huge batch touches them all.
   failed += expect(close(touched(d, 1.0f64), 8.0f64, 0.000000001f64), "one token touches 8 experts");
   failed += expect(touched(d, 100000.0f64) > 255.9f64, "a large batch touches all 256");
+  // A small dense model, on the machine with only memory bandwidth. A step reads all the weights but
+  // the input embedding, and the cache. By hand:
+  //   weights 32 * (41943040 + 3 * 4096 * 14336) + 32000 * 4096 = 7110393856,
+  //   cache 1000 * 32 * 2 * 8 * 128 = 65536000.
+  let dense = Model { name: "dense", layers: 32, dense_layers: 32, hidden: 4096, vocab: 32000, heads: 32, attn: 1, q_lora: 0, kv_lora: 0, qk_nope: 0, qk_rope: 0, v_dim: 0, kv_heads: 8, head_dim: 128, dense_inter: 14336, experts: 0, topk: 0, shared: 0, moe_inter: 0, lin_layers: 0, lin_heads: 0, lin_dim: 0, lin_conv: 0, topk_pos: 0, idx_heads: 0, idx_dim: 0, gate: 0, latent: 0, ewb: 0.0f64, state_b: 0.0f64 };
+  failed += expect(touched(dense, 1.0f64) == 0.0f64, "a dense model has no experts to touch");
+  let want_dense = (7110393856.0f64 + 65536000.0f64) / 750000000000.0f64 + 32.0f64 * 0.00003f64;
+  failed += expect(close(decode_step(dense, t, 1, 1000), want_dense, 0.000000001f64), "a decode step of a dense model reads its weights and its cache");
   show("cost_toy", got_step, want_pre, prefill_time(d, tf, 1000));
   // For the Python port: realistic layouts, one with several domains, one tensor parallel, one cut in contexts.
   show("cost_nvl72", weight_bytes(d, n72), decode_step(d, n72, 512, 8192), prefill_time(d, n72, 8192));
   show("cost_two_nodes", weight_bytes(d, two_fast), decode_step(d, two_fast, 256, 8192), prefill_time(d, two_fast, 8192));
   show("cost_tp_glm", weight_bytes(g, tg), decode_step(g, tg, 32, 8192), prefill_time(g, tg, 8192));
+  let d8 = deploy(h100(), 1, 8, 0, 1, 2.0f64, 2.0f64, 0.0f64, 0.0f64);
+  show("cost_dense", weight_bytes(dense, d8), decode_step(dense, d8, 1, 1000), prefill_time(dense, d8, 1000));
   let cut = deploy(b200(), 1, 72, 1, 8, 1.0f64, 1.0f64, 0.0f64, 0.0f64);
   show("cost_cp8", kv_bytes(d, cut, 18, 1000000), decode_step(d, cut, 18, 200000), prefill_time(d, cut, 200000));
   return failed;
