@@ -63,7 +63,7 @@ def compile_program(name, source, machine):
 
 
 def tensor(name, ty, rows):
-    return (f"  let {name}_h : Tensor<{ty}, [{rows}, {ROW}]> = Tensor<{ty}>([{rows}, {ROW}]);\n"
+    return (f"  let {name}_h : Tensor<{ty}, [{rows}, {ROW}]> = Tensor<{ty}, [{rows}, {ROW}]>::new();\n"
             f"  let {name} = transfer({name}_h, Memory::HBM);\n")
 
 

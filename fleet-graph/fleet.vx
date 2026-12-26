@@ -9,8 +9,8 @@
 
 import core::convert;
 import core::num;
-import graph;
-import hw;
+import fleet_graph::graph;
+import fleet_graph::hw;
 import std::vec;
 
 struct Fleet {

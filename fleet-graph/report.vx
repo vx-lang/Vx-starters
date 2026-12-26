@@ -3,12 +3,12 @@
 
 import core::convert;
 import core::num;
-import cost;
-import fleet;
-import hw;
-import model;
-import network;
-import plan;
+import fleet_graph::cost;
+import fleet_graph::fleet;
+import fleet_graph::hw;
+import fleet_graph::model;
+import fleet_graph::network;
+import fleet_graph::plan;
 import std::vec;
 
 fn fl(x : i32) -> f64 {
