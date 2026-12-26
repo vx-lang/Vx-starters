@@ -9,7 +9,8 @@ Rank 0 prints one line per measurement: `measured <name> key=value ...`. calibra
 lines and says what to change in cost.vx and hw.vx. Run it on a quiet machine: another job on the
 GPUs, or a power cap, moves every number. The header line records what the machine says it is.
 
-NOT YET RUN ON A GPU. It was written on a machine without one; the first run is the test.
+The one-GPU measurements ran on a Tesla T4, which has no fp8. The all-to-all and the send have NOT
+RUN on more than one GPU yet. A run on one GPU skips them.
 
 What is measured, and the factor of cost.vx it feeds:
 
@@ -97,6 +98,8 @@ def main():
             say(rank, "gemm_fp8", flops_per_s=2 * m**3 / t)
         except Exception as e:  # the signature of _scaled_mm has changed between versions
             say(rank, "gemm_fp8", error=type(e).__name__)
+            if rank == 0:
+                print(f"gemm_fp8: {e}", file=sys.stderr, flush=True)
     del x, y
 
     # Launch overhead: a tiny kernel, back to back.
@@ -123,32 +126,35 @@ def main():
         lat, bw = fit_line(pts[2:])  # the small sizes are latency, not a line
         say(rank, label, ranks=size, lat_s=lat, bytes_per_s=bw)
 
-    node = rank // gpn
-    local = dist.new_group(list(range(node * gpn, (node + 1) * gpn)))
-    a2a(local, "a2a_local")
+    if gpn > 1:
+        # Every rank must create the groups of all the nodes. If a rank creates only its own, the
+        # groups of two nodes get the same name and can read each other's setup data.
+        local, _ = dist.new_subgroups(group_size=gpn)
+        a2a(local, "a2a_local")
     if world > gpn:
         a2a(dist.group.WORLD, "a2a_world")
 
     # Point to point: the handoff of a pipeline. Rank 0 sends to the same GPU of the next node (or,
     # on one node, to the next GPU, which is NVLink).
-    peer = gpn if world > gpn else 1
-    pts = []
-    for kb in (16, 64, 256, 1024, 4096, 16384):
-        buf = torch.empty(kb * 512, device=dev, dtype=torch.bfloat16)
+    if world > 1:
+        peer = gpn if world > gpn else 1
+        pts = []
+        for kb in (16, 64, 256, 1024, 4096, 16384):
+            buf = torch.empty(kb * 512, device=dev, dtype=torch.bfloat16)
 
-        def hop():
-            if rank == 0:
-                dist.send(buf, peer)
-            elif rank == peer:
-                dist.recv(buf, 0)
+            def hop():
+                if rank == 0:
+                    dist.send(buf, peer)
+                elif rank == peer:
+                    dist.recv(buf, 0)
 
-        dist.barrier()
-        t = timed(hop)
-        t = torch.tensor([t], device=dev)
-        dist.all_reduce(t, op=dist.ReduceOp.MAX)
-        pts.append((kb * 1024, t.item()))
-    lat, bw = fit_line(pts[2:])
-    say(rank, "p2p", peer=peer, lat_s=lat, bytes_per_s=bw)
+            dist.barrier()
+            t = timed(hop)
+            t = torch.tensor([t], device=dev)
+            dist.all_reduce(t, op=dist.ReduceOp.MAX)
+            pts.append((kb * 1024, t.item()))
+        lat, bw = fit_line(pts[2:])
+        say(rank, "p2p", peer=peer, lat_s=lat, bytes_per_s=bw)
     dist.destroy_process_group()
 
 

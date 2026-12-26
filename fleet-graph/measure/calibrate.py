@@ -42,6 +42,7 @@ def f(row, key):
 def factors(rows):
     """-> list of (name, assumed, measured, note)."""
     mach = rows["machine"]
+    world, gpn = f(mach, "world"), f(mach, "gpus_per_node")
     spec = next((v for k, v in SPEC.items() if k in mach["gpu"]), None)
     if spec is None:
         raise SystemExit(f"no spec for {mach['gpu']}: add it to SPEC")
@@ -53,20 +54,24 @@ def factors(rows):
     if "gemm_fp8" in rows and "flops_per_s" in rows["gemm_fp8"] and fp8 > 0:
         out.append(("mfu (fp8)", ASSUMED["mfu"], f(rows["gemm_fp8"], "flops_per_s") / fp8, "8192^3 scaled_mm"))
     out.append(("launch (us per kernel)", ASSUMED["layer_overhead_s"] * 1e6, f(rows["launch"], "us"), "cost.vx counts one overhead per LAYER, a layer has many kernels"))
-    a = rows["a2a_local"]
-    r = f(a, "ranks")
-    # A GPU keeps 1/r of its bytes. Only the rest goes over NVLink, so only the rest counts.
-    out.append(("comm_eff (NVLink all-to-all)", ASSUMED["comm_eff"], f(a, "bytes_per_s") * (r - 1) / r / nvl, "remote bytes / spec"))
-    if "a2a_world" in rows:
+    # measure.py uses the same three conditions. They come from the `machine` line, and not from the
+    # lines that are there, so a file that was cut short is an error.
+    if gpn > 1:
+        a = rows["a2a_local"]
+        r = f(a, "ranks")
+        # A GPU keeps 1/r of its bytes. Only the rest goes over NVLink, so only the rest counts.
+        out.append(("comm_eff (NVLink all-to-all)", ASSUMED["comm_eff"], f(a, "bytes_per_s") * (r - 1) / r / nvl, "remote bytes / spec"))
+    if world > gpn:
         w = rows["a2a_world"]
         n = f(w, "ranks")
-        gpn = f(rows["machine"], "gpus_per_node")
         # cost.vx: seconds = bytes * (n - gpn) / n / (`cross` * comm_eff).
         out.append(("comm_eff (network all-to-all)", ASSUMED["comm_eff"], f(w, "bytes_per_s") * (n - gpn) / n / nic, "remote bytes / NIC spec"))
         out.append(("lat (us, network all-to-all)", 6.0, f(w, "lat_s") / 2 * 1e6, "cost.vx adds 2 * lat; 6 us is the example's guess"))
-    p = rows["p2p"]
-    out.append(("p2p bytes/s / NIC" if "a2a_world" in rows else "p2p bytes/s / NVLink", ASSUMED["comm_eff"], f(p, "bytes_per_s") / (nic if "a2a_world" in rows else nvl), "pipeline.vx send_time uses comm_eff"))
-    out.append(("p2p lat (us)", 6.0, f(p, "lat_s") * 1e6, "pipeline.vx adds lat once per send"))
+    if world > 1:
+        p = rows["p2p"]
+        link, link_name = (nic, "NIC") if world > gpn else (nvl, "NVLink")
+        out.append((f"p2p bytes/s / {link_name}", ASSUMED["comm_eff"], f(p, "bytes_per_s") / link, "pipeline.vx send_time uses comm_eff"))
+        out.append(("p2p lat (us)", 6.0, f(p, "lat_s") * 1e6, "pipeline.vx adds lat once per send"))
     return out
 
 
@@ -83,11 +88,10 @@ def a2a_rate(remote_share, link, eff):
     return nbytes / seconds
 
 
-def sample(gpu, spec):
+def sample(gpu, spec, world, gpn):
     """-> (the lines of a run with known factors, those factors). The numbers are invented: this
     checks the arithmetic of this file, not any GPU."""
     hbm, bf16, fp8, nvl, nic = spec
-    world, gpn = 16, 8
     lines = [
         f"measured machine gpu={gpu} sm=1 hbm_bytes=1 world={world} gpus_per_node={gpn} torch=x cuda=y",
         f"measured hbm_copy bytes_per_s={0.9 * hbm}",
@@ -101,11 +105,17 @@ def sample(gpu, spec):
         want["mfu (fp8)"] = 0.5
     else:
         lines.append("measured gemm_fp8 error=RuntimeError")
-    lines.append(f"measured a2a_local ranks={gpn} lat_s=1e-05 bytes_per_s={a2a_rate((gpn - 1) / gpn, nvl, 0.8)}")
-    lines.append(f"measured a2a_world ranks={world} lat_s=2e-05 bytes_per_s={a2a_rate((world - gpn) / world, nic, 0.6)}")
-    lines.append(f"measured p2p peer={gpn} lat_s=8e-06 bytes_per_s={0.75 * nic}")
-    want.update({"comm_eff (NVLink all-to-all)": 0.8, "comm_eff (network all-to-all)": 0.6,
-                 "lat (us, network all-to-all)": 10.0, "p2p bytes/s / NIC": 0.75, "p2p lat (us)": 8.0})
+    if gpn > 1:
+        lines.append(f"measured a2a_local ranks={gpn} lat_s=1e-05 bytes_per_s={a2a_rate((gpn - 1) / gpn, nvl, 0.8)}")
+        want["comm_eff (NVLink all-to-all)"] = 0.8
+    if world > gpn:
+        lines.append(f"measured a2a_world ranks={world} lat_s=2e-05 bytes_per_s={a2a_rate((world - gpn) / world, nic, 0.6)}")
+        lines.append(f"measured p2p peer={gpn} lat_s=8e-06 bytes_per_s={0.75 * nic}")
+        want.update({"comm_eff (network all-to-all)": 0.6, "lat (us, network all-to-all)": 10.0,
+                     "p2p bytes/s / NIC": 0.75, "p2p lat (us)": 8.0})
+    elif world > 1:
+        lines.append(f"measured p2p peer=1 lat_s=8e-06 bytes_per_s={0.75 * nvl}")
+        want.update({"p2p bytes/s / NVLink": 0.75, "p2p lat (us)": 8.0})
     return "\n".join(lines), want
 
 
@@ -129,13 +139,21 @@ def selftest():
     # Copied from hw.vx, and not from SPEC, to find a wrong figure in SPEC.
     a100_40 = (1.555e12, 312e12, 0.0, 300e9, 25e9)
     a100_80 = (2.039e12, 312e12, 0.0, 300e9, 25e9)
+    one, one_want = sample("NVIDIA_H100_80GB_HBM3", h100, 1, 1)
+    eight, _ = sample("NVIDIA_H100_80GB_HBM3", h100, 8, 8)
+    cut = "\n".join(line for line in eight.splitlines() if "a2a_local" not in line)
     checks = [
-        ("H100", sample("NVIDIA_H100_80GB_HBM3", h100)),
-        ("A100 40 GB", sample("NVIDIA_A100-SXM4-40GB", a100_40)),
-        ("A100 80 GB", sample("NVIDIA_A100-SXM4-80GB", a100_80)),
+        ("1 node x 1 GPU", sample("NVIDIA_H100_80GB_HBM3", h100, 1, 1)),
+        ("2 nodes x 1 GPU", sample("NVIDIA_H100_80GB_HBM3", h100, 2, 1)),
+        ("1 node x 8 GPUs", sample("NVIDIA_H100_80GB_HBM3", h100, 8, 8)),
+        ("2 nodes x 8 GPUs", sample("NVIDIA_H100_80GB_HBM3", h100, 16, 8)),
+        ("A100 40 GB", sample("NVIDIA_A100-SXM4-40GB", a100_40, 16, 8)),
+        ("A100 80 GB", sample("NVIDIA_A100-SXM4-80GB", a100_80, 16, 8)),
         # hw.vx has no PCIe A100. The 80 GB one has slower memory than the SXM4 one.
-        ("PCIe A100", (sample("NVIDIA_A100_80GB_PCIe", a100_80)[0],
+        ("PCIe A100", (sample("NVIDIA_A100_80GB_PCIe", a100_80, 16, 8)[0],
                        "SystemExit('no spec for NVIDIA_A100_80GB_PCIe: add it to SPEC')")),
+        ("1 GPU, with the a2a_local line of an older measure.py", (one + "\nmeasured a2a_local ranks=1 lat_s=1e-05 bytes_per_s=1e11", one_want)),
+        ("8 GPUs, a2a_local is missing", (cut, "KeyError('a2a_local')")),
     ]
     bad = 0
     for name, (text, want) in checks:
