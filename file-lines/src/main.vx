@@ -1,0 +1,60 @@
+// file-lines: count the lines, words, and characters in a text file.
+
+import std::root;
+import std::string;
+import std::vec;
+import std::fs;
+
+fn is_space(b : u8) -> bool {
+  return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  if args.len() <= 1 {
+    println!("usage: file-lines <file>");
+    return 1;
+  }
+  let path = args.get_ref(1);
+  let opened = File::open(&root.files, path, OpenMode::Read);
+  if opened.is_err() {
+    println!("could not open {}", path);
+    return 1;
+  }
+  let mut file = opened.unwrap();
+  let mut buf = Vec<u8>::new();
+  for _i in 0..4096 {
+    buf.push(0);
+  }
+  let mut lines : i64 = 0;
+  let mut words : i64 = 0;
+  let mut chars : i64 = 0;
+  let mut in_word = false;
+  loop {
+    let n = file.read(&mut buf);
+    if n.is_err() {
+      println!("could not read {}", path);
+      return 1;
+    }
+    let count = n.unwrap();
+    if count == 0 {
+      break;
+    }
+    chars += count as i64;
+    for i in 0..(count as i32) {
+      let b = buf.get(i);
+      if b == 10 {
+        lines += 1;
+      }
+      if is_space(b) {
+        in_word = false;
+      } else {
+        if !in_word {
+          words += 1;
+        }
+        in_word = true;
+      }
+    }
+  }
+  println!("{} lines, {} words, {} characters", lines, words, chars);
+  return 0;
+}

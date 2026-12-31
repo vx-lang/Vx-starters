@@ -1,0 +1,61 @@
+// csv-sum: sum the second column of a small CSV, skipping the header.
+
+import std::root;
+import std::string;
+import std::vec;
+import std::fs;
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  if args.len() <= 1 {
+    println!("usage: csv-sum <file>");
+    return 1;
+  }
+  let path = args.get_ref(1);
+  let opened = File::open(&root.files, path, OpenMode::Read);
+  if opened.is_err() {
+    println!("could not open {}", path);
+    return 1;
+  }
+  let mut file = opened.unwrap();
+  let mut buf = Vec<u8>::new();
+  for _i in 0..4096 {
+    buf.push(0);
+  }
+  let read = file.read(&mut buf);
+  if read.is_err() {
+    println!("could not read {}", path);
+    return 1;
+  }
+  let count = read.unwrap() as i32;
+  let mut sum : i64 = 0;
+  let mut rows : i32 = 0;
+  let mut line_start = 0;
+  let mut line_no = 0;
+  let mut i = 0;
+  while i <= count {
+    let at_end = i == count;
+    let newline = if at_end { true } else { buf.get(i) == 10 };
+    if newline {
+      if i > line_start && line_no > 0 {
+        let mut comma = line_start;
+        while comma < i && buf.get(comma) != 44 {
+          comma += 1;
+        }
+        if comma < i {
+          let parsed = i64::parse(&buf, comma + 1, i);
+          if parsed.is_err() {
+            println!("bad number on line {}", line_no + 1);
+            return 1;
+          }
+          sum += parsed.unwrap();
+          rows += 1;
+        }
+      }
+      line_no += 1;
+      line_start = i + 1;
+    }
+    i += 1;
+  }
+  println!("sum {} from {} rows", sum, rows);
+  return 0;
+}
