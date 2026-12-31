@@ -1,0 +1,87 @@
+// grep-lite: print the lines of a file that contain a word.
+
+import std::root;
+import std::string;
+import std::vec;
+import std::fs;
+
+fn contains(line : &Vec<u8>, start : i32, end : i32, word : &Vec<u8>) -> bool {
+  let n = end - start;
+  let m = word.len();
+  if m == 0 || m > n {
+    return false;
+  }
+  let mut i = 0;
+  while i <= n - m {
+    let mut j = 0;
+    let mut same = true;
+    while j < m {
+      if line.get(start + i + j) != word.get(j) {
+        same = false;
+      }
+      j += 1;
+    }
+    if same {
+      return true;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+fn print_line(line : &Vec<u8>, start : i32, end : i32) -> void {
+  let mut piece = Vec<u8>::new();
+  let mut i = start;
+  while i < end {
+    piece.push(line.get(i));
+    i += 1;
+  }
+  let text = String::from_utf8(&piece);
+  if text.is_ok() {
+    println!("{}", text.unwrap());
+  }
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  if args.len() <= 2 {
+    println!("usage: grep-lite <word> <file>");
+    return 1;
+  }
+  let word = args.get_ref(1).to_bytes();
+  let path = args.get_ref(2);
+  let opened = File::open(&root.files, path, OpenMode::Read);
+  if opened.is_err() {
+    println!("could not open {}", path);
+    return 1;
+  }
+  let mut file = opened.unwrap();
+  let mut buf = Vec<u8>::new();
+  for _i in 0..8192 {
+    buf.push(0);
+  }
+  let read = file.read(&mut buf);
+  if read.is_err() {
+    println!("could not read {}", path);
+    return 1;
+  }
+  let count = read.unwrap() as i32;
+  let mut start = 0;
+  let mut i = 0;
+  let mut hits = 0;
+  while i <= count {
+    let at_end = i == count;
+    let newline = if at_end { true } else { buf.get(i) == 10 };
+    if newline {
+      if i > start && contains(&buf, start, i, &word) {
+        print_line(&buf, start, i);
+        hits += 1;
+      }
+      start = i + 1;
+    }
+    i += 1;
+  }
+  if hits == 0 {
+    return 1;
+  }
+  return 0;
+}
