@@ -1,0 +1,43 @@
+// todo-list: keep a list of items in a Vec, then remove one.
+
+import std::string;
+import std::vec;
+
+struct Task {
+  title : String,
+  done : bool,
+}
+
+fn show(items : &Vec<Task>) -> void {
+  for i in 0..items.len() {
+    let task = items.get_ref(i);
+    if task.done {
+      print!("[x] ");
+    } else {
+      print!("[ ] ");
+    }
+    println!("{}", task.title);
+  }
+}
+
+fn main() -> i32 {
+  let mut items = Vec<Task>::new();
+  items.push(Task { title : String::from_literal("buy milk"), done : false });
+  items.push(Task { title : String::from_literal("write hello"), done : false });
+  items.push(Task { title : String::from_literal("read the docs"), done : false });
+
+  println!("all tasks:");
+  show(&items);
+
+  items.get_ref(1); // keep the borrow rules simple: mark done by replacing
+  let done = Task { title : String::from_literal("write hello"), done : true };
+  items.set(1, done);
+
+  println!("after finishing one:");
+  show(&items);
+
+  items.pop();
+  println!("after removing the last:");
+  show(&items);
+  return 0;
+}

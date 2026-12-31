@@ -1,0 +1,10 @@
+// tensor-matmul: multiply two 4x4 matrices on the CPU.
+
+fn main() -> i32 {
+  let a = Tensor<f32, [4, 4]>::fill(2.0);
+  let b = Tensor<f32, [4, 4]>::fill(3.0);
+  let c = a @ b;
+  print(c[0][0]);
+  print("\n");
+  return 0;
+}

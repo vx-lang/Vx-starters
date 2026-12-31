@@ -1,5 +1,29 @@
 # Vx starter projects
 
+## Start here
+
+If you are new to Vx, start with these small programs, in this order:
+
+1. [`hello`](hello)
+2. [`cli-args`](cli-args)
+3. [`fizzbuzz`](fizzbuzz)
+4. [`temperature`](temperature)
+5. [`grades`](grades)
+6. [`todo-list`](todo-list)
+7. [`file-lines`](file-lines)
+8. [`errors`](errors)
+9. [`csv-sum`](csv-sum)
+10. [`tensor-matmul`](tensor-matmul)
+11. [`place-and-transfer`](place-and-transfer)
+12. [`spawn-on-device`](spawn-on-device)
+13. [`will-it-fit-mini`](will-it-fit-mini)
+14. [`grep-lite`](grep-lite)
+15. [`json-lines`](json-lines)
+16. [`unit-convert`](unit-convert)
+
+The rest of the projects are larger, and many are about training, inference, or GPUs.
+
+
 Small, complete programs written in [Vx](https://github.com/vx-lang/Vx), most of them about the
 software around machine learning. They have two jobs:
 

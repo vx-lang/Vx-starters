@@ -1,0 +1,42 @@
+// grades: turn a score into a letter grade.
+
+import std::root;
+import std::string;
+import std::vec;
+
+fn print_grade(score : i32) -> void {
+  if score >= 90 {
+    print!("A");
+    return;
+  }
+  if score >= 80 {
+    print!("B");
+    return;
+  }
+  if score >= 70 {
+    print!("C");
+    return;
+  }
+  if score >= 60 {
+    print!("D");
+    return;
+  }
+  print!("F");
+}
+
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  if args.len() <= 1 {
+    println!("usage: grades <score>");
+    return 1;
+  }
+  let text = args.get_ref(1).to_bytes();
+  let score = i64::parse(&text, 0, text.len()).unwrap() as i32;
+  if score < 0 || score > 100 {
+    println!("score must be between 0 and 100");
+    return 1;
+  }
+  print!("{} -> ", score);
+  print_grade(score);
+  print!("\n");
+  return 0;
+}

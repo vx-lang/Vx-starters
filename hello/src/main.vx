@@ -1,0 +1,8 @@
+// hello: print a line and exit.
+//
+//   vxc src/main.vx
+
+fn main() -> i32 {
+  print!("Hello, Vx!\n");
+  return 0;
+}

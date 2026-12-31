@@ -1,0 +1,9 @@
+// Small conversion helpers used by main.vx.
+
+pub fn km_to_miles(km : f64) -> f64 {
+  return km * 0.621371;
+}
+
+pub fn kg_to_pounds(kg : f64) -> f64 {
+  return kg * 2.20462;
+}

@@ -1,0 +1,33 @@
+import units;
+
+// unit-convert: a tiny library plus a program that uses it.
+
+import std::root;
+import std::string;
+import std::vec;
+
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  if args.len() <= 2 {
+    println!("usage: unit-convert <km|kg> <value>");
+    return 1;
+  }
+  let kind = args.get_ref(1);
+  let text = args.get_ref(2).to_bytes();
+  let value = f64::parse(&text, 0, text.len());
+  if value.is_err() {
+    println!("'{}' is not a number", args.get_ref(2));
+    return 1;
+  }
+  let n = value.unwrap();
+  let kind_bytes = kind.to_bytes();
+  if kind_bytes.len() == 2 && kind_bytes.get(0) == 107 && kind_bytes.get(1) == 109 {
+    println!("{} km = {} miles", n, km_to_miles(n));
+    return 0;
+  }
+  if kind_bytes.len() == 2 && kind_bytes.get(0) == 107 && kind_bytes.get(1) == 103 {
+    println!("{} kg = {} pounds", n, kg_to_pounds(n));
+    return 0;
+  }
+  println!("usage: unit-convert <km|kg> <value>");
+  return 1;
+}

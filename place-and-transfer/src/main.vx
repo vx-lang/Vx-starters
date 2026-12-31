@@ -1,0 +1,9 @@
+// place-and-transfer: put a small tensor on the GPU, then bring it back to the host.
+
+fn main() -> i32 {
+  let host = Tensor<f32, [4]>::fill(2.0);
+  let on_gpu = transfer(host, Memory::GPU_HBM);
+  let back = transfer(on_gpu, Memory::CPU_DRAM);
+  println!("{}", back[0]);
+  return 0;
+}
