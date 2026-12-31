@@ -1,0 +1,17 @@
+// cli-args: print each argument, or usage if none were given.
+
+import std::root;
+import std::string;
+import std::vec;
+
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  if args.len() <= 1 {
+    println!("usage: cli-args <words...>");
+    return 1;
+  }
+  for i in 1..args.len() {
+    let arg = args.get_ref(i);
+    println!("{}", arg);
+  }
+  return 0;
+}

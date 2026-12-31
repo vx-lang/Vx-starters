@@ -1,0 +1,17 @@
+// temperature: convert Celsius to Fahrenheit for a few values.
+
+fn c_to_f(c : f64) -> f64 {
+  return c * 9.0 / 5.0 + 32.0;
+}
+
+fn main() -> i32 {
+  let values : Tensor<f64, [4]> = [0.0, 20.0, 37.0, 100.0];
+  for i in 0..4 {
+    let c = values[i];
+    print!(c);
+    print!(" C = ");
+    print!(c_to_f(c));
+    print!(" F\n");
+  }
+  return 0;
+}
