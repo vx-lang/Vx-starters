@@ -1,0 +1,62 @@
+// json-lines: print the name field from each JSON object on its own line.
+
+import std::root;
+import std::string;
+import std::vec;
+import std::fs;
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  if args.len() <= 1 {
+    println!("usage: json-lines <file>");
+    return 1;
+  }
+  let path = args.get_ref(1);
+  let opened = File::open(&root.files, path, OpenMode::Read);
+  if opened.is_err() {
+    println!("could not open {}", path);
+    return 1;
+  }
+  let mut file = opened.unwrap();
+  let mut buf = Vec<u8>::new();
+  for _i in 0..8192 {
+    buf.push(0);
+  }
+  let read = file.read(&mut buf);
+  if read.is_err() {
+    println!("could not read {}", path);
+    return 1;
+  }
+  let count = read.unwrap() as i32;
+  let mut i = 0;
+  while i < count {
+    // Find the next "name" key, then the quoted value after the colon.
+    if i + 6 < count && buf.get(i) == 34 && buf.get(i + 1) == 110 && buf.get(i + 2) == 97 && buf.get(i + 3) == 109 && buf.get(i + 4) == 101 && buf.get(i + 5) == 34 {
+      let mut j = i + 6;
+      while j < count && buf.get(j) != 58 {
+        j += 1;
+      }
+      j += 1;
+      while j < count && buf.get(j) != 34 {
+        j += 1;
+      }
+      j += 1;
+      let start = j;
+      while j < count && buf.get(j) != 34 {
+        j += 1;
+      }
+      let mut piece = Vec<u8>::new();
+      let mut k = start;
+      while k < j {
+        piece.push(buf.get(k));
+        k += 1;
+      }
+      let text = String::from_utf8(&piece);
+      if text.is_ok() {
+        println!("{}", text.unwrap());
+      }
+      i = j;
+    }
+    i += 1;
+  }
+  return 0;
+}

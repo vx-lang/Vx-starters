@@ -1,0 +1,11 @@
+// spawn-on-device: write a value on the GPU, then copy it back.
+
+fn main() -> i32 {
+  let mut on_gpu = Tensor<f32, [4], Memory::GPU_HBM>::new();
+  spawn on(Topology::GPU) {
+    on_gpu[0] = 7.0;
+  }
+  let back = transfer(on_gpu, Memory::CPU_DRAM);
+  println!("{}", back[0]);
+  return 0;
+}

@@ -1,0 +1,10 @@
+// will-it-fit-mini: place a tensor in device memory. The compiler accepts or refuses it
+// depending on the machine file.
+
+fn main() -> i32 {
+  let w = Tensor<i4, [4]>::new();
+  let on_device = transfer(w, Memory::HBM);
+  let _back = transfer(on_device, Memory::CPU_DRAM);
+  println!("placed");
+  return 0;
+}

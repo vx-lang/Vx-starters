@@ -1,0 +1,6 @@
+// The same idea, but the GPU tensor is read on the host without a transfer.
+fn main() -> i32 {
+  let on_gpu = Tensor<f32, [4], Memory::GPU_HBM>::fill(2.0);
+  println!("{}", on_gpu[0]);
+  return 0;
+}
