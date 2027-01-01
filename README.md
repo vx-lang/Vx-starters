@@ -4,22 +4,22 @@
 
 If you are new to Vx, start with these small programs, in this order:
 
-1. [`hello`](hello)
-2. [`cli-args`](cli-args)
-3. [`fizzbuzz`](fizzbuzz)
-4. [`temperature`](temperature)
-5. [`grades`](grades)
-6. [`todo-list`](todo-list)
-7. [`file-lines`](file-lines)
-8. [`errors`](errors)
-9. [`csv-sum`](csv-sum)
-10. [`tensor-matmul`](tensor-matmul)
-11. [`place-and-transfer`](place-and-transfer)
-12. [`spawn-on-device`](spawn-on-device)
-13. [`will-it-fit-mini`](will-it-fit-mini)
-14. [`grep-lite`](grep-lite)
-15. [`json-lines`](json-lines)
-16. [`unit-convert`](unit-convert)
+1. [`hello`](hello) - minimal hello world program
+2. [`cli-args`](cli-args) - reading command-line arguments
+3. [`fizzbuzz`](fizzbuzz) - loops and conditionals
+4. [`temperature`](temperature) - basic arithmetic and conversions   
+5. [`grades`](grades) - computing and formatting results
+6. [`todo-list`](todo-list) - simple list and state handling
+7. [`file-lines`](file-lines) - reading lines from a file
+8. [`errors`](errors) - error handling basics
+9. [`csv-sum`](csv-sum) - parsing and summing CSV values
+10. [`tensor-matmul`](tensor-matmul) - minimal tensor matrix multiplication
+11. [`place-and-transfer`](place-and-transfer) - basic placement and transfer
+12. [`spawn-on-device`](spawn-on-device) - spawning work on a device
+13. [`will-it-fit-mini`](will-it-fit-mini) - quick memory-fit check
+14. [`grep-lite`](grep-lite) - simple text search
+15. [`json-lines`](json-lines) - reading JSON data lines
+16. [`unit-convert`](unit-convert) - multi-file unit conversions
 
 The rest of the projects are larger, and many are about training, inference, or GPUs.
 
